@@ -7,7 +7,7 @@ Authorization header and NEVER printed or written to the results (every message 
 the first 401 (the Studio locks the client out after a few failures, so this never retries).
 
 Each case submits real jobs (apps or recipes), waits for them, downloads every result, and checks the FILES: an image is decoded
-and must not be blank or flat, a video is probed with ffprobe (duration, size) and must have motion between two frames, audio must have
+and must not be blank or flat, a video is probed with ffprobe (duration, size) and the animate case requires spatial change, audio must have
 a duration. A job that "concluiu" without a valid file is a FAIL. Status vocabulary of the report: OK (files checked) / FALHOU /
 PULADO (precondition missing, reason given). Results go to <out>/results-<time>.json and the files to <out>/<case>/ so a person can LOOK
 at them; nothing here is a benchmark: the seconds are wall time of one run on whatever GPU the Colab gave.
@@ -28,6 +28,8 @@ import requests
 from PIL import Image, ImageDraw, ImageStat
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PREFIX = "/clonfield/api"
 DEFAULT_ENV = ROOT.parent / ".env"
 FINAL = ("concluído", "falhou", "cancelado", "travado")
@@ -405,11 +407,29 @@ def case_upscale_gpu(run):
     return run.collect("upscale_gpu", job), f"{secs}s · modo {params['mode']}"
 
 
+def check_animation(files, root):
+    from cf_loop import motion_review
+
+    videos = [item for item in files if item["kind"] == "video"]
+    if not videos:
+        raise ValueError("A animação terminou sem vídeo.")
+    for video in videos:
+        report = motion_review(root / video["file"])
+        if report.get("detail"):
+            raise ValueError(report["detail"])
+        if not report["active"]:
+            raise ValueError("Nenhum par de quadros com variação espacial suficiente na animação.")
+        if len(report["brightness_jumps"]) >= 2:
+            raise ValueError("Vários saltos bruscos de brilho na animação. Revise a tomada.")
+        video["motion_review"] = report
+
+
 def case_animate(run):
     source = _need(run, "create_turbo")
     params = {**run.defaults("animate"), "image": [source], "prompt": "slow gentle camera drift, subtle motion", "seconds": 2, "fast": False}
     job, secs = run.run_job("animate", "animate", params)
     files = run.collect("animate", job)
+    check_animation(files, run.out)
     videos = [r for r in job["results"] if r["kind"] == "video"]
     if videos:
         run.kept["animate"] = run.import_result(job, videos[0])

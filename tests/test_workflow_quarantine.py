@@ -64,3 +64,21 @@ def test_timeout_targets_own_prompt_and_persists_status(tmp_path, monkeypatch):
     calls.clear()
     resumed = cf_workflows.collect(Session({}), tmp_path, job, timeout=0, stop_on_timeout=False)
     assert resumed["status"] == "aguardando_coleta" and not calls
+
+
+def test_collect_keeps_sampler_progress_when_decoding_starts(monkeypatch, tmp_path):
+    seen = []
+    session = Session({})
+    monkeypatch.setattr(cf_workflows, "queue_state", lambda *_: ("running", 0))
+    monkeypatch.setattr(cf_workflows, "persist", lambda *_: None)
+
+    def events(socket, delay, prompt_id, graph, say):
+        say(.63, desc="passo 12/20")
+        say(.25, desc="CreateVideo")
+        session.data = {"ours": {"outputs": {}}}
+        return True
+
+    monkeypatch.setattr(cf_workflows, "wait_events", events)
+    cf_workflows.collect(session, tmp_path, dict(prompt_id="ours", results=[]), 5,
+                         progress=lambda f, desc: seen.append((f, desc)), socket=object())
+    assert seen[-3:-1] == [(.63, "passo 12/20"), (.63, "CreateVideo")]

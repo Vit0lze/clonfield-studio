@@ -59,3 +59,34 @@ def seam(path):
     else:
         verdict, label = ("emenda visível", f"a volta ao início salta {ratio:.1f}× um passo normal; o loop tem um corte")
     return dict(frames=int(len(clip)), baseline=round(baseline, 5), seam=round(jump, 5), ratio=round(ratio, 2), verdict=verdict, label=label)
+
+
+def motion_review(path, expected_frames=None):
+    """Screen for near-static intervals. Spatial change includes camera motion and cuts."""
+    if expected_frames is not None and not 3 <= expected_frames <= MAX_FRAMES:
+        return {"detail": f"A análise de movimento requer de 3 a {MAX_FRAMES} quadros."}
+    try:
+        clip = frames(path)
+    except LoopError:
+        return {"detail": "Não foi possível decodificar o vídeo para medir o movimento."}
+    if expected_frames is not None and len(clip) != expected_frames:
+        return {"detail": "A contagem de quadros divergiu durante a análise de movimento."}
+    # Remove a uniform brightness offset per pair. Work one pair at a time to bound RAM.
+    jumps = []
+    active = longest = run = start = 0
+    luma = np.array([.299, .587, .114], dtype=np.float32)
+    for index, (left, right) in enumerate(zip(clip, clip[1:])):
+        delta = (right - left) @ luma
+        if abs(float(delta.mean())) >= .25:
+            jumps.append(index + 1)  # zero-based index of the frame after the jump
+        changed = np.abs(delta - np.median(delta)) > 12 / 255
+        if changed.mean() >= .005:
+            active += 1
+            run = 0
+        else:
+            run += 1
+            if run > longest:
+                longest, start = run, index + 1 - run
+    pairs = len(clip) - 1
+    return dict(pairs=pairs, active=active, longest_quiet=longest, quiet_start=start if longest else None,
+                low=active < .2 * pairs, brightness_jumps=jumps)

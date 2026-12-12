@@ -778,7 +778,7 @@ def run_ltxv(ctx, p, tier):
         if direct:
             take["path"] = output.resolve().relative_to(Path(ctx.out_dir).resolve()).as_posix()
             ctx.check()
-            take.update(finish.compare_video_delivery(output, planned))
+            review_video_delivery(take, output, planned)
             takes.append(take)
     if takes:
         ctx.job.require_all_files = True
@@ -825,6 +825,12 @@ def run_a14b_staged(ctx, graph, prepare, title, family="wan", *, progress=None):
         return [path for path in collect_job(ctx, job) if path.suffix != ".latent"]
 
 
+def review_video_delivery(take, output, planned):
+    take.update(finish.compare_video_delivery(output, planned))
+    if take.get("actual"):
+        take["motion_review"] = loopmeter.motion_review(output, take["actual"]["frames"])
+
+
 def describe_wan_take(ctx, graph, graph_hash, output, requested_seconds, model, references, preview):
     sampler, latent, encoding = (graph[node]["inputs"] for node in ("3", "55", "57"))
     fps, frames = encoding["fps"], latent["length"]
@@ -834,7 +840,7 @@ def describe_wan_take(ctx, graph, graph_hash, output, requested_seconds, model, 
                 requested_seconds=requested_seconds, planned=planned, prompt=graph["6"]["inputs"]["text"],
                 graph_sha256=graph_hash)
     ctx.check()
-    take.update(finish.compare_video_delivery(output, planned))
+    review_video_delivery(take, output, planned)
     actual = take.get("actual")
     if references:
         if actual is None:
@@ -1540,7 +1546,9 @@ def build_registry():
             dict(id="model", type="chips", label="Modelo", default=wan.FLF_DEFAULT if last_frame else wan.DEFAULT_MODEL,
                  options=[o for o in wan_model_options(mode) if o["value"].startswith("a14b")] if last_frame else wan_model_options(mode),
                  help="A14B é a rota de maior qualidade; o Q4_K_S rodou na T4 do Colab (12,7 GB de RAM), o Q6_K não coube lá. O 5B é o leve."),
-            dict(id="size", type="chips", label="Proporção", default=next(iter(wan.SIZES)), options=wan_size_options()),
+            dict(id="size", type="chips", label="Proporção", default=next(iter(wan.SIZES)), options=wan_size_options(),
+                 help=("Com Wan 5B Q6, prefira 832 × 480 para cenas horizontais. Em 512 × 288, confira se há clarões ou deformações antes de produzir mais variações."
+                       if mode == wan.IMAGE_MODE else "")),
             dict(id="seconds", type="slider", label="Duração (s)", default=3, min=wan.SECONDS[0], max=wan.SECONDS[1], step=0.5,
                  help="Vira quadros pelo FPS; o Wan aceita 4n+1 quadros e o Studio arredonda."),
             dict(id="variations", type="seg", label="Variações", default=1, options=[opt(n, str(n), "") for n in range(1, 5)]),

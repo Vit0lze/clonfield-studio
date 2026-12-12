@@ -215,7 +215,15 @@ def collect(session, folder, job, timeout, progress=None, socket=None, graph=Non
     next_report = start
     failures = 0
     absent = 0
-    say = progress or (lambda *args, **kwargs: None)
+    reported = 0.0
+
+    def say(fraction, desc):
+        # Queue heartbeats and node changes can arrive after a sampler step.
+        nonlocal reported
+        reported = max(reported, fraction)
+        if progress:
+            progress(reported, desc=desc)
+
     try:
         while time.monotonic() < deadline:
             if control is not None and control.cancelled:

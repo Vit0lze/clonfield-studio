@@ -1012,3 +1012,8 @@ dialog.save-flow .row{justify-content:flex-end;gap:8px}
 .chroma-sampler summary { color: var(--muted); cursor: pointer; }
 .chroma-sample-frame { display: block; width: 100%; height: auto; margin-block: 6px; cursor: crosshair; }
 .chroma-sample-frame[hidden] { display: none; }
+
+.take-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 10px; }
+.take-strip figure { margin: 0; min-width: 0; }
+.take-strip canvas { display: block; width: 100%; max-height: 240px; object-fit: contain; border-radius: 6px; }
+.take-strip figcaption { margin-top: 4px; font-size: 12px; }

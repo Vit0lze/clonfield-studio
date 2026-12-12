@@ -68,3 +68,49 @@ Em **Sinal distante**, o limiar padrão de 0,003 marcou pouca variação de 0 a 
 | Composição, máscaras e 3D | Chroma, reenquadramento, máscaras e janela de execução do FaceFusion têm testes locais. Templates, MOSS e 3D passaram pela validação de grafos no ComfyUI em CPU em rodadas anteriores. | Testar movimento ocluso, cabelo, blur, mudanças de foco e paralaxe. Validar de fato as saídas 3D, MOSS, SeedVR2, OpenJutsu e FaceFusion em vídeo. [Testes com ComfyUI real](../tests/test_comfy_real.py) |
 | Fábrica, áudio e Cinema | Os testes exercitam codecs, cache, cancelamento, montagem, legendas, sincronização e um pacote editorial renderizado. A Fábrica tem uma execução histórica com narração e legendas. | Medir sincronismo e inteligibilidade no filme completo, rever transições de ação e comparar o mix ouvido com o material aberto no editor de destino. [Validação histórica em GPU](VALIDACAO_GPU.md) |
 | Portal, fila, ativos e fluxos | Testes em processo cobrem persistência, entrega, arcos de execução e reabertura. Interações críticas foram reproduzidas em DOM simulado. | Rodar a sessão inteira no navegador com conexão intermitente e ativos que mudam de versão durante a montagem. |
+
+## Etapa 1 · Do quadro inicial à tomada em movimento
+
+A primeira cena usa um conversível vermelho de perfil numa estrada costeira molhada. A cor facilita conferir o deslocamento em relação ao guard-rail. O pedido de câmera fixa permite separar movimento do carro e deslocamento do fundo. Os critérios visuais são preservar carroceria, rodas e reflexo, mover o veículo para a direita e manter a costa estável.
+
+### Como repetir
+
+Use um worker ComfyUI com o nó GGUF e os módulos do repositório. A execução original usou ComfyUI v0.44.0 numa Tesla T4 e reiniciou o worker entre as duas etapas para liberar memória. O script opera sobre o worker já disponível. Ele não aloca nem encerra sessões do Colab. Os dois primeiros comandos podem baixar modelos. O último é local e usa FFmpeg com drawtext.
+
+```sh
+python3 tests/gpu/coastal_take.py flux outputs/tomada-nova
+python3 tests/gpu/coastal_take.py wan outputs/tomada-nova
+python3 tests/gpu/coastal_take.py review outputs/tomada-nova
+```
+
+O script registra os prompts e a seed 4351. O FLUX.2 Klein 4B gera 768 × 448 em quatro passos. O Wan 2.2 TI2V 5B Q6_K usa a imagem como referência, com 20 passos e CFG 5. O pedido de 2 s a 16 fps resulta em 33 quadros por causa da restrição de comprimento do modelo. A duração codificada prevista é 2,0625 s. A [folha de contato](../outputs/t4-stage1/wan-30fps.jpg) usa 62 amostras a 30 fps com repetições. A medição usa os 33 quadros nativos.
+
+### O que a revisão mede
+
+- Nas entregas diretas de Wan e LTX, a revisão compara cada par consecutivo em 96 × 96, de 3 a 400 quadros. Desconta a mediana da mudança de luminância para reduzir o efeito de uma alteração global de exposição. Conta o par se pelo menos 0,5% dos pixels mudarem mais de 12 níveis em 255.
+- Abaixo de 20% de pares ativos, o portal sinaliza pouca variação. A maior pausa aparente de pelo menos 0,25 s aparece com tempos aproximados pelo fps médio. O resultado continua disponível. O teste remoto de animação exige vídeo decodificável e pelo menos um par ativo.
+- Um corte, um movimento de câmera ou ruído localizado podem elevar a contagem. Movimento sutil ou isolado pode passar despercebido. Avaliar direção, anatomia, identidade, textura e coerência física exige conferir os quadros.
+- No controle feito com a mesma imagem congelada, 0 de 32 pares passaram o limiar e o detector de congelamento marcou 2,0625 s. A entrega passou nos requisitos de formato, duração e resolução.
+- O controle de exposição marca diferenças absolutas de pelo menos 0,25 na luminância média normalizada de quadros vizinhos. O relatório armazena os índices a partir de zero. A interface conta quadros a partir de um. Um salto suspende o início automático na grade de resultados e dois reprovam o teste remoto da cena contínua. Um corte intencional também pode acionar o aviso. Essa heurística não certifica segurança fotossensível.
+
+### Teste comparativo na T4
+
+O quadro inicial preserva espaço na direção pedida e o reflexo no asfalto. O conversível aparece sem motorista, uma limitação de continuidade para a ação proposta. A revisão abaixo considera somente imagem e movimento. A cena não inclui áudio.
+
+A primeira geração com UniPC levou 299,06 s, incluindo o preparo dos pesos. A diferença RGB média do quadro inicial foi de 1,52% da escala. Houve variação em 32/32 pares e nenhum congelamento ou trecho preto marcado pelo detector de continuidade. A folha revelou fortes distorções, desaparecimento do carro e seis saltos de brilho nos quadros nativos 3, 5, 12, 13, 27 e 28. **Tomada reprovada.** A fidelidade do primeiro quadro e a quantidade de movimento não garantem continuidade.
+
+A segunda geração mudou apenas o sampler para Euler e levou 167,60 s com pesos em disco. O detector marcou quatro saltos, a carroceria permaneceu instável e as cores do cenário se romperam. **Tomada reprovada.** O tempo menor inclui a diferença de cache e não permite inferir vantagem de velocidade do sampler.
+
+Para repetir as variações, copie o mesmo `flux.png` para duas pastas novas e substitua o estágio `wan` por `euler` ou `cfg`. Use `review` em cada pasta. Os tempos de geração foram medidos nos grafos executados no Colab. O script de reprodução foi consolidado depois das execuções. A revisão local foi exercitada nos arquivos baixados.
+
+No portal, **Inspecionar quadros sem reproduzir** busca seis amostras ao longo do arquivo e os pares dos primeiros seis saltos de exposição. A busca do navegador é aproximada. Para avaliar a sequência, a folha de contato permite inspecionar cada amostra na régua de 30 fps. A barra do worker conserva o progresso atingido pelo sampler ao passar à decodificação.
+
+Reduzir apenas o CFG de 5 para 2,5 com o sampler UniPC levou 168,79 s e deixou cinco saltos de brilho. **Tomada reprovada.** A próxima comparação usa o estágio `wide` com a receita inicial em 832 × 480 e a revisão `review-wide`.
+
+### Resultado em 832 × 480
+
+A [tomada em 832 × 480](../outputs/t4-stage1/wide/wan.mp4) levou 242,26 s com os pesos em disco. O maior uso de memória de GPU observado durante a amostragem foi de 13.107 MiB. A diferença RGB média inicial foi de 1,21%, com 32/32 pares ativos, zero saltos de brilho e nenhum trecho preto ou congelado detectado. A [folha de contato](../outputs/t4-stage1/wide/wan-30fps.jpg) preserva a silhueta e o cenário com muito mais estabilidade.
+
+Nos quadros 1, 9, 17, 25 e 33, o centro horizontal dos pixels vermelhos ficou em 363, 382, 405, 432 e 450 px. A borda da falésia na linha 175 ficou em 401, 402, 403, 402 e 395 px. Usamos pixels abaixo da linha 198 com R > 90, R > 1,65 G e R > 1,5 B. Para localizar a falésia, buscamos o primeiro pixel da linha com média RGB abaixo de 105. O deslocamento relativo de cerca de 93 px sustenta o movimento para a direita. Ainda há deriva de fundo. O avanço é modesto para uma arrancada e a água projetada pelas rodas não ficou evidente.
+
+**Aprovada como prévia de movimento.** O resultado justifica recomendar o tamanho padrão de 832 × 480 para essa cena. Uma única composição e uma seed não bastam para generalizar a todas as cenas. A [comparação local](../outputs/t4-stage1/index.html) inclui o controle congelado e as quatro versões. Os arquivos gerados ficam em outputs, fora do Git.

@@ -72,6 +72,7 @@ async def test_wan_records_each_seed_and_measures_encoded_delivery(tmp_path, mon
         assert recipe["seed"] == 271 and recipe["params"]["variations"] == 1
         assert recipe["graph_sha256"] == second["graph_sha256"]
         assert recipe["video_delivery"]["actual"]["frames"] == 8
+        assert recipe["video_delivery"]["motion_review"] == second["motion_review"]
 
         repeated = (await client.post("jobs", json={"app": "text2video", "params": reopened})).raise_for_status().json()
         async with asyncio.timeout(8):

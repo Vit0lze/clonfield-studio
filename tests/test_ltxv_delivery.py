@@ -53,6 +53,7 @@ def test_ltx_records_effective_seed_before_worker_mutation_and_retake(tmp_path, 
     takes = ctx.job.params['_video_takes']
     assert [t['seed'] for t in takes] == [814, 271]
     assert all(t['status'] == 'ok' and t['actual']['frames'] == 9 for t in takes)
+    assert all(t["motion_review"]["pairs"] == 8 for t in takes)
     assert seen == ['entrada.png', 'entrada.png']
     previous_hash = takes[1]['graph_sha256']
     cf_apps.run_ltxv(ctx, {**params, 'variations': 1, 'seed': 271}, SimpleNamespace())

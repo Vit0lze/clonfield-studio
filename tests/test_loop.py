@@ -40,6 +40,7 @@ def test_a_frozen_clip_is_reported_as_unmeasurable_not_as_a_perfect_loop(tmp_pat
     Image.new("RGB", (128, 128), (40, 90, 160)).save(tmp_path / "s.png")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-loop", "1", "-i", str(tmp_path / "s.png"), "-t", "2", "-r", "24", "-pix_fmt", "yuv420p", str(out)], check=True)
     assert loop.seam(out)["verdict"] == "parado"
+    assert loop.motion_review(out, 48)["active"] == 0
 
 
 def test_unreadable_or_tiny_inputs_are_refused_with_the_reason(tmp_path):
@@ -97,3 +98,50 @@ def test_loop_job_reports_the_measured_seam_in_the_job_message(tmp_path, monkeyp
     ctx.job.message = ""
     cf_apps.run_wan(ctx, dict(base, variations=2), cf_tiers.detect())  # two takes: the worst one is reported
     assert "emenda visível" in ctx.job.message and "pior de 2" in ctx.job.message
+
+
+def test_motion_review_tracks_local_change_and_refuses_partial_results(tmp_path):
+    video = clip(tmp_path, "moving", 1.0)
+    report = loop.motion_review(video, 48)
+    assert report == dict(pairs=47, active=47, longest_quiet=0, quiet_start=None, low=False, brightness_jumps=[])
+    assert "detail" in loop.motion_review(video, 49)
+    assert "detail" in loop.motion_review(tmp_path / "lost.mp4", 40)
+    assert "detail" in loop.motion_review(video, loop.MAX_FRAMES + 1)
+
+
+def test_motion_ignores_uniform_flicker_and_flags_one_cut(monkeypatch):
+    data = np.zeros((12, 96, 96, 3), dtype=np.float32)
+    data[1::2] += .2
+    data[5:, :, :48] += .6
+    monkeypatch.setattr(loop, "frames", lambda _: data)
+    assert loop.motion_review("clip", 12) == dict(pairs=11, active=1, longest_quiet=6, quiet_start=5, low=True, brightness_jumps=[5])
+
+
+def test_remote_animate_demands_a_video_with_spatial_change(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "gpu"))
+    from validate_remote import check_animation
+
+    with pytest.raises(ValueError, match="sem vídeo"):
+        check_animation([{"kind": "image"}], tmp_path)
+    still = clip(tmp_path, "stalled", 0)
+    with pytest.raises(ValueError, match="variação espacial"):
+        check_animation([dict(kind="video", file=still.name)], tmp_path)
+    moving = clip(tmp_path, "go", 1)
+    item = dict(kind="video", file=moving.name)
+    check_animation([item], tmp_path)
+    assert item["motion_review"]["active"] == 47
+
+
+def test_remote_animate_rejects_repeated_exposure_jumps(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "gpu"))
+    from validate_remote import check_animation
+
+    data = np.zeros((9, 96, 96, 3), dtype=np.float32)
+    data[1::2] = .7
+    data[3:, :, :48] += .2
+    monkeypatch.setattr(loop, "frames", lambda _: data)
+    assert loop.motion_review("clip")["brightness_jumps"] == list(range(1, 9))
+    with pytest.raises(ValueError, match="brilho"):
+        check_animation([dict(kind="video", file="clip.mp4")], tmp_path)

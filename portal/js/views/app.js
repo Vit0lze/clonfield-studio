@@ -19,6 +19,69 @@ export function prefillAsset(target, ref) {
 }
 export const assetRef = (made, kind) => ({ id: made.version.version_id, name: made.asset.title, kind, url: made.url });
 
+// Seek a single paused decoder on demand. Never start playback to inspect a suspect take.
+function takeStrip(result, actual, jumps) {
+  if (!result || !(actual.fps > 0 && actual.frames > 1)) return null;
+  const last = actual.frames - 1;
+  const indices = new Set(Array.from({ length: 6 }, (_, i) => Math.round(i * last / 5)));
+  for (const frame of (jumps || []).slice(0, 6)) {
+    indices.add(frame - 1);
+    indices.add(frame);
+  }
+  const samples = [...indices].sort((a, b) => a - b);
+  const strip = h("div", { class: "take-strip" });
+  const info = h("p", { class: "muted", role: "status" });
+  const panel = h("details", null, h("summary", null, "Inspecionar quadros sem reproduzir"), info, strip);
+  let complete = false, cancel = null;
+  panel.ontoggle = () => {
+    if (!panel.open) { cancel?.(); return; }
+    if (complete || cancel) return;
+    clear(strip);
+    const video = document.createElement("video");
+    let timer, index = 0;
+    const stop = () => {
+      clearTimeout(timer);
+      video.onloadedmetadata = video.onseeked = video.onerror = null;
+      video.removeAttribute("src");
+      video.load();
+      cancel = null;
+    };
+    cancel = stop;
+    const fail = () => {
+      info.textContent = "Não consegui ler todos os quadros. Feche e abra para tentar novamente.";
+      stop();
+    };
+    const seek = () => {
+      if (!panel.isConnected || !panel.open) return stop();
+      if (index === samples.length) {
+        complete = true;
+        info.textContent = "Amostras por tempo aproximado. Os números usam a taxa média de quadros.";
+        return stop();
+      }
+      clearTimeout(timer);
+      timer = setTimeout(fail, 15000);
+      video.currentTime = (samples[index] + 0.5) / actual.fps;
+    };
+    video.onloadedmetadata = seek;
+    video.onerror = fail;
+    video.onseeked = () => {
+      const number = samples[index++];
+      const scale = Math.min(1, 384 / Math.max(video.videoWidth, video.videoHeight));
+      const canvas = h("canvas", { width: Math.round(video.videoWidth * scale), height: Math.round(video.videoHeight * scale) });
+      try { canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height); }
+      catch { return fail(); }
+      strip.append(h("figure", null, canvas, h("figcaption", null,
+        `Quadro ${number + 1}${jumps?.includes(number) ? " · salto de brilho" : ""}`)));
+      seek();
+    };
+    info.textContent = "Lendo quadros…";
+    timer = setTimeout(fail, 15000);
+    video.preload = "auto";
+    video.src = api.url(result.url);
+  };
+  return panel;
+}
+
 export async function appView(id, navigate, chromaJobId = null, chromaVersionId = null, takeOrdinal = null) {
   const [apps, models] = await Promise.all([store.loadApps(), store.loadModels()]);
   const app = apps.find(a => a.id === id);
@@ -591,10 +654,12 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       ? videoReview(job, first, matteVideo, openjutsu) : null;
     const matte = review && app.id === "chroma" ? media.find(r => r.kind === "image") : null;
     const grid = h("div", { class: `grid${media.length === 1 ? " one" : ""}` });
+    const abrupt = new Set((job.video_takes || []).filter(t => t.motion_review?.brightness_jumps?.length).map(t => t.path));
     if (!review) visibleMedia.forEach((r, i) => grid.append(h("button", { class: "shot", type: "button", style: { "--i": i }, "aria-label": `Abrir ${r.name}`, onclick: () => lightbox(r.original || r, job) },
-      r.kind === "image" ? h("img", { src: api.url(r.url), alt: job.title }) : h("video", { src: api.url(r.url), muted: true, loop: true, autoplay: true, playsinline: true }))));
+      r.kind === "image" ? h("img", { src: api.url(r.url), alt: job.title }) : h("video", { src: api.url(r.url), muted: true, loop: true, autoplay: !abrupt.has((r.original || r).path), playsinline: true }))));
     const takeDetails = (job.video_takes || []).flatMap((take, index) => {
-      if (!results.some(result => result.kind === "video" && result.path === take.path)) return [];
+      const source = results.find(result => result.kind === "video" && result.path === take.path);
+      if (!source) return [];
       const planned = take.planned || {}, actual = take.actual || {};
       const sec = value => `${value.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} s`;
       const expected = Number.isFinite(planned.seconds) ? `Previsto ${sec(planned.seconds)} · ${planned.frames} quadros a ${planned.fps} fps` : "";
@@ -603,6 +668,10 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
         take.status === "unverified" ? (take.detail || "Não foi possível conferir as medidas do arquivo.") : "";
       const review = take.anchor_review;
       const loop = take.loop_review;
+      const motion = take.motion_review;
+      const jumps = motion?.brightness_jumps;
+      const quiet = Number.isInteger(motion?.quiet_start) && actual.fps && motion.longest_quiet >= actual.fps / 4
+        ? ` Maior pausa aparente entre ${sec(motion.quiet_start / actual.fps)} e ${sec((motion.quiet_start + motion.longest_quiet) / actual.fps)}.` : "";
       const anchorLabel = frame => frame.role === "end" ? "Final" : "Início";
       const anchorRows = (review?.frames || []).map(frame => {
         if (frame.detail) return h("li", null, `${anchorLabel(frame)} · ${frame.detail}`);
@@ -613,6 +682,11 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
         h("b", null, `Tomada ${index + 1}`),
         h("p", { class: "muted" }, [`Seed ${take.seed ?? "indisponível"}`, expected, measured].filter(Boolean).join(" · ")),
         warning ? h("p", { class: "hint" }, warning) : null,
+        jumps?.length ? h("p", { class: "hint" },
+          `Mudanças bruscas de brilho em ${jumps.length} de ${motion.pairs} pares. Primeiro salto no quadro ${jumps[0] + 1}. Reprodução automática pausada nesta grade.`) : null,
+        motion ? h("p", { class: motion.low || motion.detail ? "hint" : "muted" },
+          motion.detail || `${motion.low ? "Pouco movimento aparente. " : ""}Variação visual em ${motion.active} de ${motion.pairs} pares consecutivos.${quiet} Câmera e cortes também contam.`) : null,
+        takeStrip(source, actual, jumps),
         loop ? h("p", { class: "hint" }, `Emenda do loop · ${loop.verdict} · ${loop.label}`) : null,
         review ? h("details", { class: "wan-anchor-review" }, h("summary", null, "Comparar com os quadros de referência"),
           review.detail ? h("p", { class: "hint" }, review.detail) : null,
