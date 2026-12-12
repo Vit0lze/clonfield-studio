@@ -24,7 +24,15 @@ test("Atalhos HD da foto configuram o A14B e avisam ao trocar de modelo", async 
   await expect(page.locator("label.switch").filter({hasText:"LightX2V"}).locator("input")).toBeChecked();
   await page.getByRole("button", {name:"26:15 · 1248 × 720"}).click();
   await expect(value("Largura (Personalizado)")).toHaveValue("1248");
+  const negative = page.locator(".field").filter({hasText:"Evitar"}).locator("textarea").first();
+  await expect(negative).toBeDisabled();
+  await page.getByRole("button", {name:"5 s · 832 × 480"}).click();
+  await expect(value("Largura (Personalizado)")).toHaveValue("832");
+  await expect(value("Altura (Personalizado)")).toHaveValue("480");
+  await expect(value("Duração (s)")).toHaveValue("5");
+  await hd.click();
   await choose("5B · Q6_K");
+  await expect(negative).toBeEnabled();
   await expect(hd).toBeHidden();
   await expect(page.locator("label.switch").filter({hasText:"LightX2V"}).locator("input")).not.toBeChecked();
   await expect(page.getByText(/Este modelo exige múltiplos/)).toBeVisible();

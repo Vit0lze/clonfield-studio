@@ -105,3 +105,5 @@ python3 tests/gpu/product_finish.py "$p/frame5261.png" "$p/product-hd/wan.mp4" "
 ```
 
 O teste aplica o orçamento conservador de VRAM da T4 aos grafos. Para essas dimensões, a L4 de 22,5 GiB recebe as mesmas operações. O script usa as versões do worker instalado. Para comparar a mesma entrada entre máquinas, copie os PNGs em vez de regenerá-los.
+
+A [rodada de 81 quadros](TOMADAS_81_QUADROS.md) compara duração e direção de cena com o A14B Q4.

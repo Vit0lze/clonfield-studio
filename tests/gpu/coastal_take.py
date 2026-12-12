@@ -62,7 +62,7 @@ def generate(stage, folder):
     print(target, round(time.monotonic() - start, 2), "s")
 
 
-def review(folder, *, wide=False, size=None):
+def review(folder, *, wide=False, size=None, frames=33):
     import cf_finish
     import cf_loop
     import cf_refine
@@ -72,6 +72,7 @@ def review(folder, *, wide=False, size=None):
     plan = dict(PLAN, width=832, height=480) if wide else PLAN
     if size is not None:
         plan = dict(PLAN, width=size[0], height=size[1])
+    plan = dict(plan, frames=frames, seconds=frames / plan["fps"])
     audit = cf_finish.compare_video_delivery(video, plan)
     if audit["status"] != "ok":
         raise SystemExit(f"Entrega fora do plano {audit}")
@@ -81,9 +82,10 @@ def review(folder, *, wide=False, size=None):
         video, audit["actual"], plan, [("start", still)], folder / "wan-start.png")
     quality = cf_refine.video_quality(video, lambda: None)
     audit["quality"] = {k: quality[k] for k in ("freeze", "black", "frame_count")}
-    # 33 frames at 16 fps map to 62 samples at 30 fps. The last two cells stay empty.
+    # Round up to full rows so a longer take is never truncated to its first 64 samples.
+    rows = (frames * 30 + 8 * plan["fps"] - 1) // (8 * plan["fps"])
     vf = ("fps=30,scale=192:108:force_original_aspect_ratio=decrease,pad=192:108:(ow-iw)/2:(oh-ih)/2,drawtext=text='%{n}':x=4:y=4:fontsize=12:fontcolor=white:"
-          "box=1:boxcolor=black@0.7,tile=8x8:padding=2:color=black")
+          f"box=1:boxcolor=black@0.7,tile=8x{rows}:padding=2:color=black")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vf", vf, "-frames:v", "1",
                     "-q:v", "2", str(folder / "wan-30fps.jpg")], check=True)
     (folder / "review.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")

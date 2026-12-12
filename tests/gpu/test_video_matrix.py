@@ -9,7 +9,7 @@ def test_wan_keeps_geometry_and_seed(name):
     cfg = vm.CASES[name]
     graph, prepare = vm.make(cfg, "driver.png")
     latent, sampler = graph["55"]["inputs"], graph["3"]["inputs"]
-    assert (latent["width"], latent["height"], latent["length"]) == (cfg.width, cfg.height, 33)
+    assert (latent["width"], latent["height"], latent["length"]) == (cfg.width, cfg.height, 81 if name.endswith("-81") else 33)
     assert graph["57"]["inputs"]["fps"] == 16
     assert graph["6"]["inputs"]["text"] == cfg.prompt
     assert graph["7"]["inputs"]["text"] == cfg.negative
@@ -80,4 +80,18 @@ def test_resolution_pair(small, big, sizes):
     assert b["8"]["class_type"] == "VAEDecodeTiled"
     assert b["8"]["inputs"].items() >= a["8"]["inputs"].items()
     del a["8"], b["8"]
+    assert a == b
+
+
+def test_driver_control_changes_only_frame_count():
+    short, long = [vm.make(vm.CASES[key], "driver.png")[0] for key in ("a14-fast", "driver-81")]
+    assert short["55"]["inputs"]["length"] == 33
+    assert long["55"]["inputs"]["length"] == 81
+    short["55"]["inputs"]["length"] = 81
+    assert short == long
+
+
+def test_portrait_direction_only_changes_positive_text():
+    a, b = [vm.make(vm.CASES[key], "frame8154.png")[0] for key in ("portrait-81", "portrait-directed-81")]
+    assert a["6"]["inputs"].pop("text") != b["6"]["inputs"].pop("text")
     assert a == b

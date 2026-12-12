@@ -36,9 +36,24 @@ class Config:
     height: int = 480
     prompt: str = scene.ACTION
     negative: str = scene.NEGATIVE
+    seconds_requested: int = 2
 
+
+PORTRAIT = ("A single continuous observational close-up on a breezy coast at sunset. "
+            "The woman looks to the right. Wind gently lifts a few loose strands of her hair. "
+            "She blinks once, then her eyes meet the camera and she slowly smiles with her lips closed. "
+            "The camera is steady. Her face stays in focus. Soft light stays constant.")
+
+DIRECTED = ("A single uninterrupted close-up at sunset. A light sea breeze moves the loose strands "
+            "at her temple. She spots a friend beside the lens. Her open eyes shift toward the lens first, "
+            "then her head follows with a small, relaxed turn. Her gaze stays on her friend as the corners "
+            "of her mouth lift into a gentle closed-mouth smile. She takes a quiet breath. "
+            "The camera stays still, her eyes sharp in the same warm side light.")
 
 CASES = {
+    "portrait-directed-81": Config("a14b-q4", 4, 1, "euler", True, prompt=DIRECTED, negative="", seconds_requested=5),
+    "portrait-81": Config("a14b-q4", 4, 1, "euler", True, prompt=PORTRAIT, negative="", seconds_requested=5),
+    "driver-81": Config("a14b-q4", 4, 1, "euler", True, seconds_requested=5),
     "driver-hd": Config("a14b-q4", 4, 1, "euler", True, width=1248, height=720),
     "product-low": Config("a14b-q4", 4, 1, "euler", True, width=768, height=432,
                           prompt=PRODUCT, negative=PRODUCT_NEGATIVE),
@@ -64,13 +79,13 @@ def make(config, image):
     if config.model == "ltxv-2b":
         res = requests.get(f"{workflows.SERVER}/object_info", timeout=60)
         res.raise_for_status()
-        graph = cf_ltxv.build(res.json(), "image", config.prompt, 2, 16, config.width, config.height, config.steps,
+        graph = cf_ltxv.build(res.json(), "image", config.prompt, config.seconds_requested, 16, config.width, config.height, config.steps,
                               config.cfg, SEED, negative=config.negative, strength=config.strength)
         if graph["73"]["inputs"]["sampler_name"] != config.sampler:
             raise ValueError("O sampler do LTX mudou no template.")
         return graph, partial(cf_ltxv.prepare, image=image)
     graph = cf_wan.make_graph(config.model, cf_wan.IMAGE_MODE, image, config.prompt, config.negative,
-                              "Personalizado", 2, 16, config.steps, config.cfg, SEED,
+                              "Personalizado", config.seconds_requested, 16, config.steps, config.cfg, SEED,
                               width=config.width, height=config.height, fast=config.fast, vram_gb=14.6)
     graph["3"]["inputs"]["sampler_name"] = config.sampler
     return graph, partial(cf_wan.prepare, image=image, model_key=config.model, mode=cf_wan.IMAGE_MODE, fast=config.fast)
@@ -101,6 +116,7 @@ def execute(case, image, root):
                 image_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
     if (dest / "run.json").exists():
         old = json.loads((dest / "run.json").read_text())
+        old.setdefault("seconds_requested", 2)
         old.setdefault("width", 832)
         old.setdefault("height", 480)
         if not all(old.get(k) == v for k, v in info.items()):

@@ -4,7 +4,7 @@ purgeLegacyCovers();
 import { connectView } from "./views/connect.js";
 import { homeView } from "./views/home.js?v=1";
 import { appsView } from "./views/apps.js";
-import { appView } from "./views/app.js?v=112";
+import { appView } from "./views/app.js?v=113";
 import { modelDetail } from "./views/models.js";
 import { libraryView } from "./views/library.js";
 import { historyView } from "./views/history.js?v=1";

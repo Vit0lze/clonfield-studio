@@ -18,14 +18,20 @@ SEEDS = (4351, 4352, 4353)
 PRODUCT_IMAGE = 'Luxury perfume commercial, cinematic close product photography. A single rectangular heavy transparent glass perfume bottle filled halfway with amber liquid, thick glass base, satin black cylindrical cap, no lettering, no branding. Entire bottle centered on a wet black stone slab, reflection in a shallow puddle. Black background with one soft diagonal shaft of warm sunlight from the left and a cool rim light at right. A few isolated water droplets on the glass. Elegant minimal high contrast studio photography, sharp silhouette, 85 mm macro lens.'
 
 
-def frames(folder, *, product=False):
+PORTRAIT_IMAGE = 'Candid photograph on location, documentary portrait, adult Brazilian woman in her thirties with dark wavy shoulder-length hair and a weathered olive field jacket at a quiet coastal bus stop. Her eyes are open, looking just past camera to the right. A pensive neutral expression, natural skin texture, freckles, defined eyes, a few loose strands of hair. Shoulders and entire head visible, three-quarter angle. Warm evening side light with a soft cool sky. Out-of-focus ocean and grassy cliffs behind her. Subtle film grain, 50mm lens at f/2.8. No text.'
+
+
+def frames(folder, *, product=False, portrait=False):
     import cf_model_lab as lab
     import cf_workflows as workflows
 
     preset = lab.PRESETS["flux2"]
     names, sources = lab.names_and_sources(preset, {}, False)
     prompt, width, height = (PRODUCT_IMAGE, 1536, 864) if product else (IMAGE, 832, 480)
-    for seed in ((5261,) if product else SEEDS):
+    seeds = (5261,) if product else SEEDS
+    if portrait:
+        prompt, width, height, seeds = PORTRAIT_IMAGE, 1248, 704, (8154,)
+    for seed in seeds:
         dest = folder / f"frame{seed}.png"
         if dest.exists():
             continue
@@ -85,16 +91,16 @@ def track_paint(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("frames", "product", "fast", "full", "review"))
+    parser.add_argument("stage", choices=("frames", "product", "portrait", "fast", "full", "review"))
     parser.add_argument("folder", type=Path)
     parser.add_argument("--seed", type=int, choices=SEEDS, help="Seed do quadro escolhido após inspeção")
     args = parser.parse_args()
     if args.stage == "review":
         coastal.review(args.folder, wide=True)
         track_paint(args.folder)
-    elif args.stage in ("frames", "product"):
+    elif args.stage in ("frames", "product", "portrait"):
         args.folder.mkdir(parents=True, exist_ok=True)
-        frames(args.folder, product=args.stage == "product")
+        frames(args.folder, product=args.stage == "product", portrait=args.stage == "portrait")
     elif args.seed is None:
         parser.error("Escolha o quadro com --seed.")
     else:

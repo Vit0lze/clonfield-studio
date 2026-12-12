@@ -237,10 +237,20 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
         }).catch(() => {});
         return field(f.label, h("div", null, input, chips), f.help);
       }
-      return field(f.label, input, f.help);
+      const row = field(f.label, input, f.help);
+      if (app.id === "animate" && f.id === "negative") {
+        const note = h("span", { class: "hint" }, "Com CFG 1, o Wan ignora este texto. Descreva a ação e a câmera no prompt principal.");
+        row.append(note);
+        refresh.push(() => {
+          const fast = values.model?.startsWith("a14b-") && values.fast;
+          input.disabled = Boolean(fast || (values.model !== "ltxv-2b" && Number(values.cfg) === 1));
+          note.hidden = !input.disabled;
+        });
+      }
+      return row;
     }
     if (f.type === "number") {
-      const input = h("input", { class: "input mono", type: "number", value: values[f.id], oninput: () => { values[f.id] = Number(input.value); if (app.id === "animate" && ["width", "height"].includes(f.id)) rerun(); } });
+      const input = h("input", { class: "input mono", type: "number", value: values[f.id], oninput: () => { values[f.id] = Number(input.value); if (app.id === "animate" && ["width", "height", "cfg"].includes(f.id)) rerun(); } });
       binders[f.id] = v => { values[f.id] = v; input.value = v; };
       return field(f.label, input, f.help);
     }
@@ -252,14 +262,14 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       if (app.id === "animate" && f.id === "size") {
         const notice = h("span", { class: "hint", role: "status" });
         const hd = h("div", { class: "row", style: { flexWrap: "wrap" } });
-        const profiles = [[1280, "16:9"], [1248, "26:15"]];
-        for (const [width, ratio] of profiles) {
+        const profiles = [[832, 480, 5, "5 s"], [1280, 720, 2, "16:9"], [1248, 720, 2, "26:15"]];
+        for (const [width, height, seconds, label] of profiles) {
           hd.append(h("button", { type: "button", class: "btn sm", onclick: () => {
-            for (const [key, value] of Object.entries({ size: "Personalizado", width, height: 720, seconds: 2, fps: 16, fast: true })) {
+            for (const [key, value] of Object.entries({ size: "Personalizado", width, height, seconds, fps: 16, fast: true })) {
               binders[key](value);
             }
             rerun();
-          } }, `${ratio} · ${width} × 720`));
+          } }, `${label} · ${width} × ${height}`));
         }
         row.append(hd, notice);
         refresh.push(() => {
@@ -270,7 +280,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
           const incompatible = custom && !values.model?.startsWith("a14b-") && (values.width % 32 || values.height % 32);
           notice.textContent = dimensions + (incompatible
             ? "Este modelo exige múltiplos de 32. Escolha outra proporção."
-            : hd.hidden ? "" : "Os atalhos HD aplicam 2 s a 16 fps com LightX2V. Use a proporção da foto para evitar cortes. Testado em L4. Na T4, prefira 832 × 480.");
+            : hd.hidden ? "" : "Os atalhos usam 16 fps e LightX2V. Em 720p, aplicam 2 s. Em 480p, 5 s. Use a proporção da foto para evitar cortes.");
         });
       }
       return row;
@@ -292,6 +302,9 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
           toggle.hidden = !values.model?.startsWith("a14b-");
           if (toggle.hidden) binders.fast(false);
         });
+        const note = h("div", { class: "hint" }, "LightX2V fixa 4 passos e CFG 1. O texto de Evitar não tem efeito.");
+        refresh.push(() => { note.hidden = !values.fast || !values.model?.startsWith("a14b-"); });
+        return h("div", null, toggle, note);
       }
       return toggle;
     }
