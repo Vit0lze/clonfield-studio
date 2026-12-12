@@ -309,3 +309,20 @@ def test_a14b_runs_two_prompts_with_the_memory_freed_between_them_and_the_latent
     with pytest.raises(cf_apps.JobError, match="não voltou depois do reinício"):
         cf_apps.run_wan(Ctx(), dict(params), cf_tiers.detect())
     assert [c[0] for c in calls] == ["run"]
+
+
+def test_cached_weights_report_verification_before_upload(tmp_path, monkeypatch):
+    """Small real files exercise hashing without downloading production weights."""
+    import hashlib
+    files = []
+    for name in ("high.gguf", "low.gguf"):
+        content = name.encode()
+        (tmp_path / name).write_bytes(content)
+        files.append(("", "unused", name, "revision", len(content), hashlib.sha256(content).hexdigest()))
+    monkeypatch.setenv("CLONFIELD_COMFY_MODELS", str(tmp_path))
+    monkeypatch.setattr(wan, "files_for", lambda *args: files)
+    monkeypatch.setattr(wan, "require_nodes", lambda *args: None)
+    reports = []
+    wan.prepare(None, {}, lambda f, desc: reports.append((f, desc)), image=None)
+    assert 0 < reports[0][0] < reports[1][0] < .08
+    assert "high.gguf (1/2)" in reports[0][1] and "low.gguf (2/2)" in reports[1][1]

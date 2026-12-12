@@ -15,7 +15,7 @@ import { capabilitiesView } from "./views/capabilities.js";
 import { castView } from "./views/cast.js";
 import { assetsView } from "./views/assets.js?v=113";
 import { cinemaView } from "./views/cinema.js?v=111";
-import { flowsView } from "./views/flows.js?v=99";
+import { flowsView } from "./views/flows.js?v=100";
 import { loadFavs } from "./favs.js";
 import { installPalette } from "./palette.js";
 

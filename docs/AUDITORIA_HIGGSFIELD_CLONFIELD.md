@@ -124,3 +124,52 @@ O [ensaio com a seleção do conversível](SELECAO_E_EDICAO_DE_OBJETOS.md) compa
 **Reprovado como tomada final.** O carro avança sem um motorista visível, a arrancada tem pouco deslocamento relativo e a reação da pista molhada não convence. Esses problemas já aparecem na geração de origem. Comparar a estabilidade do brilho ou a quantidade de quadros diferentes não basta para aprovar uma ação.
 
 O [ensaio de referência visual](SELECAO_E_EDICAO_DE_OBJETOS.md#ensaio-com-e-sem-referência-na-t4) melhorou a proximidade da cor, mas a edição generativa ainda redesenha peças. A próxima avaliação da geração de base deve verificar a presença do motorista desde o quadro inicial, rotação das rodas coerente com o avanço, contato com a pista, reflexos e resposta da água durante toda a aceleração. Avaliar o original antes de gastar GPU em edição, interpolação ou ampliação.
+
+## Etapa 3 · Direção por plano e teste do motorista
+
+Em **Fluxos → Storyboard em filme** ou **Planos prontos em filme**, escolha o formato e o modelo de vídeo. Um movimento em uma única linha vale para todos os planos. Para dirigir cada plano, escreva uma linha de movimento para cada imagem, na ordem da montagem. Linhas vazias são ignoradas. A prévia avisa quando as contagens divergem e impede o envio. No storyboard, descreva no primeiro campo o que precisa estar visível desde o início de cada plano, incluindo pessoas e objetos em contato.
+
+Exemplo para três imagens de um conversível, em ordem de plano geral, detalhe da roda e perfil do motorista.
+
+```text
+Locked roadside camera. The car accelerates to the right, spray trailing behind both tires.
+Track alongside the front wheel. The rim spins clockwise as water sprays backwards.
+Hold the driver's profile in frame. His hands stay on the steering wheel as the coast moves past.
+```
+
+A montagem continua sem som. A animação usa 832 × 480 em paisagem e 480 × 832 na vertical. O vídeo quadrado usa 640 × 640 ou 608 × 608 se o número de quadros exceder o orçamento conservador de uma T4. A etapa de montagem ajusta o recorte para a proporção final. Confira as bordas de cada plano.
+
+| Opção de animação | Pesos de vídeo sem cache | Ritmo | Passos |
+| --- | ---: | ---: | ---: |
+| Wan 5B Q6 | 12,4 GB | 24 fps | 20 |
+| Wan A14B Q4 | 24,5 GB | 16 fps | 20 |
+| Wan A14B Q4 com LightX2V | 26,9 GB | 16 fps | 4 |
+
+Os tamanhos vêm do inventário de arquivos em `cf_wan.py`. A estimativa de download no portal desconta os arquivos presentes ao abrir a lista. A conferência de integridade ocorre na execução. A geração das imagens iniciais tem pesos separados. O A14B processa dois especialistas em sequência. Os testes dos grafos cobrem as três opções e os três formatos. A qualidade de cada combinação precisa ser conferida em vídeo.
+
+### Como repetir o ensaio
+
+Com o worker ComfyUI v0.44.0 e ComfyUI-GGUF instalados, execute a primeira etapa e escolha visualmente uma das três imagens. O script usa uma sessão já aberta. As etapas de geração podem baixar pesos. A revisão é local.
+
+```sh
+python3 tests/gpu/driver_take.py frames outputs/ensaio-motorista
+python3 tests/gpu/driver_take.py fast outputs/ensaio-motorista --seed 4352
+python3 tests/gpu/driver_take.py review outputs/ensaio-motorista/fast/4352
+```
+
+A opção `full` usa 20 passos sem os adaptadores rápidos e grava em outra pasta. A seed da imagem é escolhida no comando e a do vídeo é 4351. No ensaio desta rodada, a T4 recebeu os módulos de geração e executou os dois grafos separados com reinício do ComfyUI entre eles. A triagem e a revisão foram feitas localmente. A [imagem 4351](../outputs/driver/frame4351.png) cortou parte da roda traseira. A [4353](../outputs/driver/frame4353.png) cortou a traseira. Na [4352](../outputs/driver/frame4352.png), o motorista e as duas rodas estão visíveis e sobra pista à direita.
+
+A revisão mede a posição da pintura vermelha abaixo da linha 198 com o mesmo critério do ensaio inicial. O centro dos pixels visíveis perde valor como medida de avanço quando parte do carro sai da tela. A folha a 30 fps repete quadros da entrega nativa de 16 fps. O enquadramento, a descrição e o modelo mudaram juntos em relação ao conversível anterior, portanto a comparação avalia o conjunto da produção.
+
+### Resultado da T4 com LightX2V
+
+A [nova tomada](../outputs/driver/wan.mp4) tem 33 quadros a 16 fps em 832 × 480, sem áudio. O processo de vídeo levou 461,3 s com os pesos em disco, incluindo reinícios e verificação. A [comparação sincronizada](../outputs/driver/compare.mp4) mostra a geração anterior acima e a nova abaixo. Também estão disponíveis a [folha a 30 fps](../outputs/driver/wan-30fps.jpg), [nove amostras nativas](../outputs/driver/samples.jpg) e a [medição por quadro](../outputs/driver/paint.json). Esses arquivos ficam no diretório local de resultados, fora do Git.
+
+| Quadro nativo, contando desde 1 | 1 | 9 | 17 | 25 |
+| --- | ---: | ---: | ---: | ---: |
+| Centro da pintura no ensaio anterior, px | 363 | 382 | 405 | 432 |
+| Centro da pintura com motorista, px | 304 | 317 | 403 | 602 |
+
+No segundo ensaio, os avanços sucessivos em blocos de oito quadros foram de cerca de 13, 86 e 199 px. A partir do quadro 26 há pintura vermelha na borda direita. O centro deixa de representar o carro completo. A falésia permanece aproximadamente no mesmo lugar. Há um motorista visível e o reflexo acompanha a saída. A checagem marcou 30 de 32 pares ativos, sem salto de brilho, tela preta ou congelamento.
+
+**Aprovado para estudar a arrancada. Pendente para entrega final.** O contorno do para-brisa muda na passagem da vista lateral para a traseira. O giro das rodas fica indistinto no desfoque e falta uma esteira de água convincente. Para separar o efeito da destilação, repetir com a mesma imagem 4352, seed de vídeo 4351, enquadramento e instrução de movimento, usando o perfil de 20 passos. Avaliar os dois clipes nas mesmas posições temporais antes de alterar o padrão das receitas.

@@ -6,9 +6,12 @@ const { open, settle, noErrorCard, expect } = require("./helpers.cjs");
 const PORTRAIT = path.join(__dirname, "fixtures", "portrait.png");
 
 test("Fluxos: receitas listadas, passos mostrados, fila de duas execuções roda de verdade", async ({ page }) => {
+  const catalog = page.waitForResponse(r => r.url().endsWith("/api/recipes") && r.ok());
   const problems = await open(page, "#/flows");
   await settle(page); await noErrorCard(page);
-  await expect(page.locator(".flow-card")).toHaveCount(18);
+  const ids = (await (await catalog).json()).map(r => r.id).sort();
+  await expect(page.locator(".flow-card")).toHaveCount(ids.length);
+  expect(await page.locator(".flow-card").evaluateAll(cards => cards.map(c => c.dataset.recipe).sort())).toEqual(ids);
   await expect(page.locator('.flow-card[data-recipe="loop_de_imagem"]')).toContainText("BLOQUEADO_GPU");
   await page.locator('.flow-card[data-recipe="polir_lote"]').click();
   await settle(page); await noErrorCard(page);
@@ -114,7 +117,7 @@ test("Fluxos: formulário de GPU mostra o estado honesto e as linhas viram passo
   await expect(page.locator(".flow-steps li[data-step]")).toHaveCount(5, { timeout: 15000 });
   await expect(page.locator(".flow-steps li[data-step=\"still\"]")).toContainText("um por item");
   await expect(page.locator("section .sr-chip", { hasText: "BLOQUEADO_GPU" })).toBeVisible();
-  await page.locator("textarea").fill("só um plano");
+  await page.getByLabel("Planos (um por linha)", {exact:true}).fill("só um plano");
   await expect(page.locator(".flow-steps .bad")).toContainText(/use de 2 a 6 linhas/);
 });
 
@@ -161,18 +164,41 @@ test("Chat: o resultado do agente tem «Salvar como fluxo» e o fluxo aparece em
 });
 
 test("Storyboard: «Planos em receita» leva as imagens dos planos para a receita e ela roda", async ({ page }) => {
-  await page.addInitScript(() => { try { sessionStorage.setItem("cf-last-storyboard", "job_e2estory"); } catch {} });
-  const problems = await open(page, "#/apps/storyboard");
+  const problems = await open(page, "#/flows");
+  await expect(page.locator(".flow-card").first()).toBeVisible();
+  await page.evaluate(async () => {
+    const {store} = await import("./js/api.js");
+    store.lastJob("storyboard", "job_e2estory");
+    location.hash = "#/apps/storyboard";
+  });
   await settle(page); await noErrorCard(page);
   await page.getByRole("button", { name: /Planos em receita/ }).click();
   await page.getByText("Animatic do storyboard").first().click();
   await expect(page).toHaveURL(/#\/flows\/animatic_do_storyboard$/, { timeout: 15000 });
   await settle(page); await noErrorCard(page);
-  await expect(page.locator('[data-status="images"]')).toContainText(/3 arquivos vindos.*plano-1\.png.*plano-3\.png/);
+  await expect(page.locator('[data-status="images"]')).toHaveText("3 arquivos vindos da tela anterior: plano-1, plano-2, plano-3");
   await expect(page.locator(".flow-steps li[data-step]")).toHaveCount(3, { timeout: 15000 });  // enquadrar, folha, animatic (sem look)
   await expect(page.locator(".flow-steps .bad")).toHaveCount(0);
   await page.getByRole("button", { name: "Rodar" }).click();
   await expect(page.locator('.flow-job[data-status="concluído"]')).toHaveCount(1, { timeout: 90000 });
   await expect(page.locator(".flow-job video")).toHaveCount(1);
   expect(problems.filter(p => !/favicon/i.test(p))).toEqual([]);
+});
+
+test("Filme vertical mostra o peso compartilhado antes de gerar", async ({ page }) => {
+  const problems = await open(page, "#/flows");
+  await page.locator('.flow-card[data-recipe="storyboard_em_filme"]').click();
+  await page.getByLabel("Formato", {exact:true}).selectOption({label:"Vertical · 9:16"});
+  await expect(page.locator(".flow-model-hint")).toContainText("Um estágio");
+  await page.getByLabel("Modelo de vídeo por plano", {exact:true}).selectOption({index:2});
+  await expect(page.locator(".flow-model-hint")).toContainText("Dois estágios");
+  await expect(page.locator(".flow-steps li[data-step]")).toHaveCount(5);
+  const motion = page.getByLabel(/Movimento dos clipes/);
+  await motion.fill("Push in\nPan left");
+  await expect(page.locator(".flow-steps .bad")).toContainText("3 planos e 2 movimentos");
+  await expect(page.getByRole("button", {name:"Rodar",exact:true})).toBeDisabled();
+  await motion.fill("Push in\nPan left\nPull back");
+  await expect(page.locator(".flow-steps li[data-step]")).toHaveCount(10);
+  await expect(page.locator('.flow-steps [data-step="move3"]')).toContainText("Animar plano 3");
+  expect(problems).toEqual([]);
 });

@@ -13,6 +13,7 @@ import re
 import cf_character
 import cf_director
 import cf_finish
+import cf_wan
 
 MAX_BATCH = 12  # variable sets queued by one request
 KINDS = ("image", "images", "video", "videos", "text", "lines", "number", "enum", "enumlist", "bool")
@@ -31,7 +32,10 @@ class Recipe:
     evidence: str = ""
 
     def public(self):
-        return dict(id=self.id, title=self.title, tagline=self.tagline, group=self.group, inputs=self.inputs, lane="gpu" if self.gpu else "cpu",
+        inputs = self.inputs
+        if self.id in ("storyboard_em_filme", "planos_em_filme"):
+            inputs = [dict(item, hints=_film_hints()) if item["id"] == "video_model" else item for item in inputs]
+        return dict(id=self.id, title=self.title, tagline=self.tagline, group=self.group, inputs=inputs, lane="gpu" if self.gpu else "cpu",
                     state=self.state, evidence=self.evidence, steps=len(self.build(self.defaults(), preview=True)["nodes"]))
 
     def defaults(self):
@@ -245,21 +249,93 @@ def build_loop(v, preview=False):
     ]}
 
 
+FILM_MODELS = {
+    "Wan 5B Q6 · 24 fps": ("5b-q6", False),
+    "Wan A14B Q4 · 16 fps · 20 passos": ("a14b-q4", False),
+    "Wan A14B Q4 · 16 fps · 4 passos com LightX2V": ("a14b-q4", True),
+}
+
+
+def _film_hints():
+    hints = {}
+    for name, (model, fast) in FILM_MODELS.items():
+        total, missing = cf_wan.download_gb(model, cf_wan.IMAGE_MODE, fast=fast)
+        count = "Dois estágios por plano." if model == "a14b-q4" else "Um estágio por plano."
+        hints[name] = (f"{count} Pesos de vídeo de {total:g} GB compartilhados pelos planos. "
+                       f"Faltam cerca de {missing:g} GB no cache atual.")
+    return hints
+
+
+def _film_motion(v):
+    model, fast = FILM_MODELS[v["video_model"]]
+    ratio = v["ratio"]
+    size = {"Paisagem · 16:9": "Horizontal · 832 × 480", "Vertical · 9:16": "Vertical · 480 × 832",
+            "Quadrado · 1:1": "Quadrado · 640 × 640"}[ratio]
+    params = dict(prompt=v["motion"], seconds=v["seconds"], model=model, fast=fast, size=size,
+                  negative="flicker, artifacts, blurry, subtitles")
+    # At five seconds, 640² exceeds the T4 frame budget on both models.
+    spec = cf_wan.MODELS[model]
+    frames = cf_wan.frames_for(v["seconds"], spec["fps"])
+    if ratio == "Quadrado · 1:1" and 640 * 640 * frames > cf_wan.budget(spec["kind"], 14.6):
+        params.update(size="Personalizado", width=608, height=608)
+    return params
+
+
+def _shot_moves(v):
+    return [line.strip() for line in v["motion"].splitlines() if line.strip()]
+
+
+def _directed_film(v):
+    """Keep each instruction tied to its own shot, including repeated source images."""
+    moves = _shot_moves(v)
+    story = "shots" in v
+    shots = [x.strip() for x in re.split(r"[\n;]+", v["shots"]) if x.strip()] if story else v["images"]
+    if len(moves) != len(shots):
+        raise ValueError(f"Há {len(shots)} planos e {len(moves)} movimentos. Use uma linha para todos ou uma por plano.")
+    nodes, animations, clips = [], [], []
+    for n, (shot, move) in enumerate(zip(shots, moves), 1):
+        if story:
+            nodes.append(dict(id=f"direct{n}", label=f"Direção do plano {n}", cap="direction",
+                              params=dict(prompt=shot, dir_genre=v["genre"])))
+            nodes.append(dict(id=f"still{n}", label=f"Gerar plano {n}", cap="app.create",
+                              bind={"prompt": f"direct{n}.text"},
+                              params=dict(aspect=v["ratio"].split()[-1], quality="standard", variations=1)))
+            source = f"still{n}.result"
+        else:
+            nodes.append(dict(id=f"frame{n}", label=f"Enquadrar plano {n}", cap="frame",
+                              inputs={"image": {"media": shot}}, params=dict(ratio=v["ratio"], fit="Preencher")))
+            source = f"frame{n}.image"
+        animations.append(dict(id=f"move{n}", label=f"Animar plano {n}", cap="app.animate", each="image",
+                               inputs={"image": {"from": source}}, params={**_film_motion(v), "prompt": move}))
+        clips.append({"from": f"move{n}.result"})
+    nodes.extend(animations)
+    nodes.append(dict(id="film", label="Juntar o filme", cap="video_join", inputs={"videos": clips},
+                      params=dict(ratio=v["ratio"], fit="Preencher", mute=True)))
+    if not story:
+        nodes.append(dict(id="seam", label="Medir o fim contra o começo", cap="loop_check",
+                          inputs={"video": {"from": "film.video"}}))
+    return {"nodes": nodes}
+
+
 def build_story_clips(v, preview=False):
+    if len(_shot_moves(v)) > 1:
+        return _directed_film(v)
     return {"nodes": [
         dict(id="shots", label="Os planos", cap="text_list", params=dict(text=v["shots"])),
         dict(id="direct", label="Direção de cinema", cap="direction", each="text", inputs={"text": {"from": "shots.texts"}}, params={"dir_genre": v["genre"]}),
-        dict(id="still", label="Imagem de cada plano", cap="app.create", each="prompt", bind={"prompt": "direct.text"}, params=dict(aspect="16:9", quality="standard", variations=1)),
-        dict(id="move", label="Animar cada imagem", cap="app.animate", each="image", inputs={"image": {"from": "still.result"}}, params=dict(prompt=v["motion"], seconds=v["seconds"], model="5b-q6", fast=False)),  # LightX2V «rápido» só existe no A14B; o 5B Q6 é o leve
-        dict(id="film", label="Juntar o filme", cap="video_join", inputs={"videos": {"from": "move.result"}}, params=dict(ratio="Paisagem · 16:9", fit="Preencher", mute=True)),
+        dict(id="still", label="Imagem de cada plano", cap="app.create", each="prompt", bind={"prompt": "direct.text"}, params=dict(aspect=v["ratio"].split()[-1], quality="standard", variations=1)),
+        dict(id="move", label="Animar cada imagem", cap="app.animate", each="image", inputs={"image": {"from": "still.result"}}, params=_film_motion(v)),
+        dict(id="film", label="Juntar o filme", cap="video_join", inputs={"videos": {"from": "move.result"}}, params=dict(ratio=v["ratio"], fit="Preencher", mute=True)),
     ]}
 
 
 def build_shots_to_film(v, preview=False):
     """Already-made shots (approved, edited or from «Storyboard») -> one clip per shot -> joined film. Unlike `storyboard_em_filme` nothing is regenerated."""
+    if len(_shot_moves(v)) > 1:
+        return _directed_film(v)
     return {"nodes": [
         dict(id="frame", label="Enquadrar cada plano", cap="frame", each="image", inputs={"image": medias(v["images"])}, params=dict(ratio=v["ratio"], fit="Preencher")),
-        dict(id="move", label="Animar cada plano", cap="app.animate", each="image", inputs={"image": {"from": "frame.image"}}, params=dict(prompt=v["motion"], seconds=v["seconds"], model="5b-q6", fast=False)),  # LightX2V «rápido» só existe no A14B; o 5B Q6 é o leve
+        dict(id="move", label="Animar cada plano", cap="app.animate", each="image", inputs={"image": {"from": "frame.image"}}, params=_film_motion(v)),
         dict(id="film", label="Juntar o filme", cap="video_join", inputs={"videos": {"from": "move.result"}}, params=dict(ratio=v["ratio"] if v["ratio"] in cf_finish.SEQUENCE_SIZES else "Paisagem · 16:9", fit="Preencher", mute=True)),
         dict(id="seam", label="Medir o fim contra o começo", cap="loop_check", inputs={"video": {"from": "film.video"}}),
     ]}
@@ -345,12 +421,14 @@ RECIPES = {r.id: r for r in [
             dict(id="seconds", kind="number", label="Duração (s)", min=2, max=5, default=3)], build_loop, gpu=True, state="BLOQUEADO_GPU", evidence="grafo validado; medidor testado com clipes reais"),
     Recipe("storyboard_em_filme", "Storyboard em filme", "Uma linha por plano: cada um vira imagem, depois clipe, e os clipes são emendados.", "Vídeo",
            [dict(id="shots", kind="lines", label="Planos (um por linha)", min=2, max=6, default="uma mulher abre uma porta velha\nela lê uma carta sobre a mesa\na luz da sala se apaga"),
-            dict(id="motion", kind="text", label="Movimento dos clipes", default="slow push in, subtle motion"), _enum("genre", "Gênero", GENRES, "drama"),
+            dict(id="motion", kind="text", label="Movimento dos clipes (uma linha para todos ou uma por plano)", multiline=True, default="slow push in, subtle motion"), _enum("genre", "Gênero", GENRES, "drama"),
+            _enum("ratio", "Formato", cf_finish.SEQUENCE_SIZES), _enum("video_model", "Modelo de vídeo por plano", FILM_MODELS),
             dict(id="seconds", kind="number", label="Segundos por clipe", min=2, max=5, default=3)], build_story_clips, gpu=True, state="BLOQUEADO_GPU",
            evidence="grafo validado; junção testada com clipes reais"),
     Recipe("planos_em_filme", "Planos prontos em filme", "Anima cada plano que você já tem (sem gerar de novo) e junta os clipes na ordem, medindo a emenda final.", "Vídeo",
-           [dict(id="images", kind="images", label="Planos, na ordem", min=2, max=8), dict(id="motion", kind="text", label="Movimento dos clipes", default="slow push in, subtle motion"),
-            _enum("ratio", "Formato", cf_finish.SEQUENCE_SIZES), dict(id="seconds", kind="number", label="Segundos por clipe", min=2, max=5, default=3)], build_shots_to_film, gpu=True, state="BLOQUEADO_GPU",
+           [dict(id="images", kind="images", label="Planos, na ordem", min=2, max=8), dict(id="motion", kind="text", label="Movimento dos clipes (uma linha para todos ou uma por plano)", multiline=True, default="slow push in, subtle motion"),
+            _enum("ratio", "Formato", cf_finish.SEQUENCE_SIZES), _enum("video_model", "Modelo de vídeo por plano", FILM_MODELS),
+            dict(id="seconds", kind="number", label="Segundos por clipe", min=2, max=5, default=3)], build_shots_to_film, gpu=True, state="BLOQUEADO_GPU",
            evidence="grafo validado contra o registro; nenhum clipe gerado aqui"),
     Recipe("personagem_pronto", "Personagem pronto para usar", "Tira o fundo, monta a folha de vistas (offload de 24 GB) e amplia.", "Criar",
            [dict(id="image", kind="image", label="Imagem do personagem"), _enum("set", "Conjunto de vistas", list(cf_character.SETS))], build_character, gpu=True, state="BLOQUEADO_GPU",

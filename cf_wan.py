@@ -314,12 +314,17 @@ def prepare(session, graph, progress, *, image, model_key=DEFAULT_MODEL, mode=TE
     files = files_for(model_key, mode, fast)
     for index, (folder, repo, filename, revision, size, sha) in enumerate(files):
         target = root / folder / Path(filename).name
+        # Preparation precedes upload (8%) and submission (17%) in cf_workflows.
+        begin = .01 + .06 * index / len(files)
+        span = .06 / len(files)
         if not (target.exists() or target.is_symlink()):
             try:
                 cf_download.fetch_hf(repo, filename, target, revision=revision, token=os.environ.get("HF_TOKEN") or None,
-                                     progress=(lambda f, desc=None, **_: progress((index + f) / len(files), desc=desc)) if progress else None)
+                                     progress=(lambda f, desc=None, **_: progress(begin + span * .9 * f, desc=desc)) if progress else None)
             except cf_download.DownloadError as exc:
                 raise ValueError(str(exc)) from None
+        if progress:
+            progress(begin + span * .9, desc=f"Conferindo SHA-256 de {target.name} ({index + 1}/{len(files)})")
         cf_download.verify_weight(target, size, sha)
     if "56" in graph:
         graph["56"]["inputs"]["image"] = upload_input(session, image)

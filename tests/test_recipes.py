@@ -272,3 +272,47 @@ def test_video_recipes_never_pair_the_fast_mode_with_the_5b_model():
                 params = node["params"]
                 model = params.get("model") or ("a14b-q6" if node["cap"] == "app.flf2v" else cf_wan.DEFAULT_MODEL)
                 assert not (params.get("fast") and cf_wan.MODELS[model]["kind"] != "a14b"), (recipe_id, node["id"], model)
+
+
+@pytest.mark.parametrize("recipe_id", ["storyboard_em_filme", "planos_em_filme"])
+@pytest.mark.parametrize("ratio", recipes.cf_finish.SEQUENCE_SIZES)
+@pytest.mark.parametrize("profile", recipes.FILM_MODELS)
+def test_film_preserves_format_through_animation(world, recipe_id, ratio, profile):
+    import cf_wan
+    registry, tier, media, _ = world
+    raw = dict(ratio=ratio, video_model=profile, seconds=5)
+    if recipe_id == "planos_em_filme":
+        raw["images"] = [ident(1), ident(2)]
+    graph = recipes.graph_for(recipe_id, raw)
+    report = dag.validate(graph, registry, tier, media.get)
+    assert report["ok"], report["errors"]
+    nodes = {n["id"]: n.get("params", {}) for n in graph["nodes"]}
+    assert nodes["film"]["ratio"] == ratio
+    if "still" in nodes:
+        assert nodes["still"]["aspect"] == ratio.split()[-1]
+    else:
+        assert nodes["frame"]["ratio"] == ratio
+    move = nodes["move"]
+    assert (move["model"], move["fast"]) == recipes.FILM_MODELS[profile]
+    spec = cf_wan.MODELS[move["model"]]
+    g = cf_wan.make_graph(move["model"], cf_wan.IMAGE_MODE, "start.png", move["prompt"], move["negative"],
+                          move["size"], move["seconds"], spec["fps"], 20, 3.5, 42,
+                          move.get("width"), move.get("height"), vram_gb=14.6, fast=move["fast"])
+    latent = g["55"]["inputs"]
+    w, h = recipes.cf_finish.SEQUENCE_SIZES[ratio]
+    assert latent["width"] / latent["height"] == pytest.approx(w / h, rel=.03)
+
+
+@pytest.mark.parametrize("rid", ["storyboard_em_filme", "planos_em_filme"])
+def test_motion_per_shot(world, rid):
+    registry, tier, media, _ = world
+    values = dict(shots="carro\nroda") if rid == "storyboard_em_filme" else dict(images=[ident(1)] * 2)
+    graph = recipes.graph_for(rid, dict(**values, motion="acelera; água na pista\n\nfreia"))
+    report = dag.validate(graph, registry, tier, media.get)
+    assert report["ok"], report["errors"]
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    assert nodes["move1"]["params"]["prompt"] == "acelera; água na pista"
+    assert nodes["move2"]["params"]["prompt"] == "freia"
+    assert nodes["film"]["inputs"]["videos"] == [{"from": "move1.result"}, {"from": "move2.result"}]
+    with pytest.raises(ValueError, match="2 planos"):
+        recipes.graph_for(rid, dict(**values, motion="A\nB\nC"))

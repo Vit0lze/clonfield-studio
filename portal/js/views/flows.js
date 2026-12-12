@@ -90,14 +90,19 @@ export async function flowsView(id, navigate) {
       }
       if (spec.kind === "bool") return switchRow(label, values[key], v => { values[key] = v; refresh(); });
       if (spec.kind === "enum") {
-        const select = h("select", { class: "input", onchange: () => { values[key] = select.value; refresh(); } }, spec.options.map(o => h("option", { value: o, selected: o === values[key] }, o)));
-        return field(label, select);
+        const hint = spec.hints ? h("p", { class: "hint flow-model-hint", role: "status" }, spec.hints[values[key]]) : null;
+        const select = h("select", { class: "input", onchange: () => {
+          values[key] = select.value;
+          if (hint) hint.textContent = spec.hints[select.value] || "";
+          refresh();
+        } }, spec.options.map(o => h("option", { value: o, selected: o === values[key] }, o)));
+        return field(label, hint ? h("div", null, select, hint) : select);
       }
       if (spec.kind === "number") {
         const input = h("input", { class: "input", type: "number", min: spec.min, max: spec.max, step: "any", value: values[key], oninput: () => { values[key] = input.value === "" ? "" : Number(input.value); refresh(); } });
         return field(label, input);
       }
-      const area = h(spec.kind === "lines" ? "textarea" : "input", { class: "input", rows: spec.kind === "lines" ? 5 : undefined, value: values[key], oninput: () => { values[key] = area.value; refresh(); } });
+      const area = h(spec.kind === "lines" || spec.multiline ? "textarea" : "input", { class: "input", rows: spec.kind === "lines" || spec.multiline ? 5 : undefined, value: values[key], oninput: () => { values[key] = area.value; refresh(); } });
       return field(label, area);
     }
 
