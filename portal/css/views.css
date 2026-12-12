@@ -1017,3 +1017,16 @@ dialog.save-flow .row{justify-content:flex-end;gap:8px}
 .take-strip figure { margin: 0; min-width: 0; }
 .take-strip canvas { display: block; width: 100%; max-height: 240px; object-fit: contain; border-radius: 6px; }
 .take-strip figcaption { margin-top: 4px; font-size: 12px; }
+
+.matte-workspace, .matte-editor { display: grid; min-width: 0; gap: 14px; }
+.matte-workspace [hidden] { display: none; }
+.matte-editor { padding: clamp(12px, 2vw, 24px); }
+.matte-editor canvas { display: block; width: 100%; max-height: 56vh; max-width: 100%; height: auto; justify-self: center; touch-action: none; cursor: crosshair; border-radius: 8px; }
+.matte-tools, .matte-issues, .matte-tools label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.matte-tools strong { margin-right: auto; }
+.matte-tools input[type=range] { width: 120px; min-width: 60px; flex: 1; }
+.matte-tools input[type=number] { width: 72px; }
+.matte-tools select { width: auto; max-width: 100%; }
+.matte-tools button[aria-pressed=true] { outline: 2px solid #50daba; outline-offset: -2px; }
+.matte-issues { max-height: 150px; overflow: auto; padding: 8px 0; }
+.matte-summary { flex-basis: 100%; }

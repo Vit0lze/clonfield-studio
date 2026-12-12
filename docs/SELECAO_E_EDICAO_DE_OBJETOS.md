@@ -54,3 +54,21 @@ O ComfyUI registrou 371,27 s de execução do grafo, sem os downloads. Uma amost
 A [comparação em vídeo](../outputs/region/comparacao.mp4) e as folhas a 30 fps da [máscara](../outputs/region/mask-30fps.jpg), do [ajuste de cor](../outputs/region/blue-30fps.jpg) e do [VACE](../outputs/region/vace-30fps.jpg) ficam em outputs, fora do Git.
 
 A inferência do SAM e a do VACE foram executadas por scripts no Colab. A composição final usou o módulo do Studio localmente. O teste de navegador usou SAM real em CPU com cinco quadros, verificou o envio dos dois vídeos para VACE e Chroma, processou a cor em CPU e abriu o Cinema após a publicação do ativo. O teste automatizado do endpoint VACE simula a geração, com arquivos reais na entrada, na composição e na publicação. O clipe de demonstração é silencioso. O teste de áudio usa um tom sintetizado.
+
+## Retocar uma máscara
+
+Em **Selecionar objeto**, abra **Retocar máscara** depois da segmentação. Também é possível começar em **Apps → Retocar máscara** com dois vídeos sincronizados. A prévia em verde mostra a região que será alterada na edição de objeto ou preservada na troca de fundo.
+
+1. Confira a lista de avisos da entrada. Clique em um aviso para ir ao quadro. A revisão assinala quadros vazios, mudanças de área de pelo menos três vezes e deslocamentos do centro superiores a 0,25 na imagem normalizada. Uma saída de cena ou um corte podem acionar o aviso.
+2. Escolha **Incluir** ou **Excluir**, ajuste o raio e defina a duração antes de pintar. A contagem começa no quadro atual. Para corrigir um quadro, mantenha a duração em 1.
+3. Para corrigir uma parte do objeto ao longo da tomada, ative **Acompanhar seleção**. O sistema desloca cada traço pela diferença entre os centros da máscara de entrada. Ele não compensa rotação, deformação ou escala. Se o objeto sumir, use um traço fixo nesse intervalo. Para câmera em movimento ou grandes variações de forma, use trechos menores.
+4. Alterne entre a tomada original, a sobreposição e a máscara para conferir o início e o fim da correção. **Desfazer** e **Refazer** operam na ordem dos traços. Cada geração admite até 80 traços, com até 512 pontos por traço.
+5. Clique em **Gerar** para salvar outra máscara em CPU, sem executar o SAM ou o VACE. **Reabrir traços** recupera a entrada e as operações de uma geração para edição. **Usar como nova máscara** começa com o resultado renderizado e uma lista vazia de traços. Mantenha os arquivos de origem disponíveis para reabrir as operações.
+
+O pincel gera uma máscara binária. Entradas com transparência gradual são convertidas com limiar 128. Os limites são conferidos no servidor. Se o navegador não abrir o H.264, a prévia usa quadros estáticos extraídos por FFmpeg.
+
+### Verificação no conversível
+
+Excluímos as duas rodas, o para-brisa e a faixa superior dos bancos com quatro traços que acompanham a máscara do SAM por 33 quadros. Aplicamos novamente −120° de matiz. Na região removida da seleção, a diferença absoluta média RGB em relação à tomada original caiu de 11,34 para 2,08 níveis em 255. A medida cobre apenas os pixels protegidos, com limiar de 128 no canal vermelho da máscara decodificada. Não é uma nota geral de qualidade. O modelo de movimento foi testado nesta cena de perfil.
+
+Arquivos locais do teste incluem a [comparação](../outputs/matte/compare.mp4), a [tomada corrigida](../outputs/matte/protected.mp4), a [máscara](../outputs/matte/fixed.mp4) e os [traços normalizados](../outputs/matte/strokes.json). O portal numera quadros a partir de 1. O JSON começa em 0 e inclui os dois extremos do intervalo.

@@ -1,6 +1,7 @@
 import { api, store, isFinal, events } from "../api.js";
 import { anchorPopover } from "../popover.js";
 import { lightEditor } from "../lights.js";
+import { matteEditor } from "../matte-editor.js?v=1";
 import { boxEditor } from "../boxes.js?v=4";
 import { openSearch } from "../search.js";
 import { favFirst, starButton, isFav } from "../favs.js";
@@ -88,7 +89,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
   const root = h("div", { class: "view" });
   if (!app) { root.append(h("div", { class: "empty" }, illustration("error"), h("h3", null, "App não encontrado"), h("a", { class: "btn", href: "#/apps" }, "Ver todos os apps"))); return { el: root }; }
 
-  const settingsName = app.id === "openjutsu" ? "openjutsu-settings" : "chroma-settings";
+  const settingsName = app.id === "matte-edit" ? "matte-settings" : app.id === "openjutsu" ? "openjutsu-settings" : "chroma-settings";
   const takeSettings = app.id === "create" ? "image-settings" : "wan-settings";
   const reopenPath = chromaJobId && Number.isInteger(takeOrdinal) && takeOrdinal > 0
     ? `/jobs/${encodeURIComponent(chromaJobId)}/${takeSettings}/${takeOrdinal}`
@@ -166,6 +167,11 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
   const runButton = h("button", { class: "btn primary lg block", type: "button", onclick: () => run() }, icon("bolt", "sm"), "Gerar");
   const refresh = [];
   const rerun = () => refresh.forEach(fn => fn());
+  const retouch = app.id === "matte-edit" ? matteEditor(values, rerun, prefill._frame ?? values.strokes?.at(-1)?.start) : null;
+  if (retouch) {
+    refresh.push(retouch.sync);
+    cleanups.push(retouch.destroy);
+  }
 
   // ---------- controls ----------
   function control(f) {
@@ -602,6 +608,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
   }
   function idle() {
     stopVideoReview?.();
+    stage.hidden = Boolean(retouch);
     clear(stage).append(h("div", { class: "idle" }, illustration("idle"), h("h3", null, app.title),
       h("p", { class: "muted" }, app.note || (setField ? "Descreva abaixo e toque em Gerar. O resultado aparece aqui, e você pode enviá-lo para outro app." : "Ajuste à esquerda e gere. O resultado aparece aqui, e você pode enviá-lo para outro app.")),
       app.blocked ? h("p", { class: "advice" }, icon("alert", "sm"), app.blocked_reason) : null,
@@ -738,7 +745,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
         h("a", { href: api.url(r.url), download: r.name }, "Baixar"))))) : null,
       job.message ? h("p", { class: "hint" }, job.message) : null,
       objectActions(job, first?.original || first),
-      h("div", { class: "actions" }, first && app.id !== "sam2" && (!review || openjutsu) ? sendMenu(first, first.original ? stateFor(job, first.original).resultJobId : job.id) : null,
+      h("div", { class: "actions" }, first && !["sam2", "matte-edit"].includes(app.id) && (!review || openjutsu) ? sendMenu(first, first.original ? stateFor(job, first.original).resultJobId : job.id) : null,
         app.id === "storyboard" ? shotsMenu(results, job.id) : null,
         downloadable ? h("a", { class: "btn sm", href: api.url(downloadable.url), download: downloadable.name }, icon("download", "sm"), "Baixar") : null,
         ["chroma", "openjutsu"].includes(app.id) && job.id !== chromaJobId
@@ -895,7 +902,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
   }
   const GROUP_ICON = { Imagem: "image", Vídeo: "video", Identidade: "user", Melhorar: "sparkle", Avançado: "sliders" };
   function objectActions(job, result) {
-    if (!result || !["sam2", "vace", "recolor"].includes(app.id)) return null;
+    if (!result || !["sam2", "matte-edit", "vace", "recolor"].includes(app.id)) return null;
     const actions = h("div", { class: "actions" });
     let saved;
     const button = (label, target) => h("button", { class: "btn sm", type: "button", onclick: async () => {
@@ -909,13 +916,22 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
           navigate("#/cinema");
         } else {
           const mask = assetRef(saved, "video");
-          store.prefill({ app: target, values: { video: [video], [target === "chroma" ? "external_matte" : "mask"]: [mask] } });
-          navigate(`#/apps/${target}`);
+          store.prefill({ app: target, values: { video: [video], [target === "chroma" ? "external_matte" : "mask"]: [mask],
+            _frame: job.matte_review?.issues?.[0]?.frame ?? 0 } });
+          navigate(target === "matte-edit" ? `#/apps/matte-edit/from/${job.id}` : `#/apps/${target}`);
         }
       } catch (error) { toast(error.message, "err"); }
       finally { buttons.forEach(b => { b.disabled = false; }); }
     } }, label);
-    if (app.id === "sam2" && job.source_video_id) {
+    if (["sam2", "matte-edit"].includes(app.id) && job.source_video_id) {
+      const report = job.matte_review;
+      if (report) actions.append(h("p", {class:"matte-summary hint"}, report.issues.length
+        ? `Confira ${report.issues.length} de ${report.frames} quadros. Primeiro aviso no quadro ${report.issues[0].frame + 1} · ${report.issues[0].reason}.`
+        : `${report.frames} quadros sem falhas de cobertura ou saltos detectados. Confira as bordas da seleção.`));
+      if (app.id === "matte-edit" && job.id !== chromaJobId) {
+        actions.append(h("a", { class: "btn sm", href: `#/apps/matte-edit/edit/${job.id}` }, "Reabrir traços"));
+      }
+      actions.append(button(app.id === "sam2" ? "Retocar máscara" : "Usar como nova máscara", "matte-edit"));
       actions.append(button("Editar objeto com VACE", "vace"), button("Ajustar cor em CPU", "recolor"), button("Trocar fundo com esta máscara", "chroma"));
     } else if (["vace", "recolor"].includes(app.id)) {
       actions.append(button("Salvar nos Ativos e abrir Cinema", "cinema"));
@@ -1131,6 +1147,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
         if (values[f.id].some(u => u.pending)) list.push("aguardando envio");
       }
     }
+    if (retouch && !values.strokes.length) list.push("pelo menos um traço na máscara");
     if (app.id === "storyboard" && (!Array.isArray(values.shot_plan?.shots) || values.shot_plan.shots.length < 2 || values.shot_plan.shots.length > 6 || values.shot_plan.shots.some(s => !s.title.trim() || s.title.trim().length > 40 || !s.prompt.trim() || s.prompt.trim().length > 600))) list.push("2 a 6 planos com título (até 40 caracteres) e descrição (até 600)");
     return list;
   }
@@ -1152,11 +1169,13 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       const job = await api.post("/jobs", { app: app.id, params });
       store.lastJob(app.id, job.id);
       watch(job);
+      if (retouch) stage.scrollIntoView({ block: "nearest" });
       store.refreshJobs().catch(() => {});
     } catch (error) { toast(error.message, "err"); }
     rerun();
   }
   function watch(job) {
+    stage.hidden = false;
     follower?.stop();
     current = job;
     isFinal(job.status) ? finished(job) : running(job);
@@ -1430,7 +1449,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
           h("div", { class: "scroll" }, blocks, extra.length ? h("details", { class: "more", open: !!reopened },
             h("summary", null, h("span", null, "Ajustes avançados"), icon("chevron-down", "sm")), h("div", { class: "body" }, extraNodes)) : null),
           h("div", { class: "foot" }, advice, missingLine, runButton)),
-        stage));
+        retouch ? h("div", {class: "matte-workspace"}, retouch.el, stage) : stage));
   }
   // A model carried in from another app wins over the default Conjunto, so nothing is switched behind the user's back.
   if (setField) {
@@ -1442,7 +1461,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
   idle();
   const last = store.lastJob(app.id);
   if (reopened?.job) watch(reopened.job);
-  else if (!reopened && last) api.get(`/jobs/${last}`).then(job => { if (!current) watch(job); }).catch(error => {
+  else if (!reopened && last && !prefill.video?.length) api.get(`/jobs/${last}`).then(job => { if (!current) watch(job); }).catch(error => {
     if (error.status === 404 && store.lastJob(app.id) === last) store.lastJob(app.id, null);
   });
   return { el: root, destroy() { follower?.stop(); clearInterval(tick); stopVideoReview?.(); cleanups.forEach(fn => fn()); } };

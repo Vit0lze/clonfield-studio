@@ -1251,6 +1251,27 @@ def run_compare(ctx, p, tier):
     return [path]
 
 
+def _matte_result(ctx, output, clip):
+    import cf_matte_quality
+
+    ctx.check()
+    if cf_object_video.inspect(output) != clip:
+        raise JobError("A máscara ficou fora de sincronia com o vídeo.")
+    report = cf_matte_quality.review(output, clip, ctx.check)
+    ctx.job.update(params={**ctx.job.params, "_matte_review": report})
+    return [output]
+
+
+def run_matte_edit(ctx, p, tier):
+    import cf_matte_edit
+
+    video, mask = Path(p["video"][0]), Path(p["mask"][0])
+    output = finish.output_path(ctx.out_dir, "mascara-retocada", ".mp4")
+    clip = cf_object_video.inspect(video)
+    cf_matte_edit.render(video, mask, output, p["strokes"], ctx.progress, ctx.check)
+    return _matte_result(ctx, output, clip)
+
+
 def run_sam2(ctx, p, tier):
     import cf_sam2
     import cf_worker
@@ -1266,10 +1287,7 @@ def run_sam2(ctx, p, tier):
             session.trust_env = False
             workflows.free_models(session)
         cf_sam2.run_isolated(video, output, box, clip.rate, ctx.progress, ctx.check)
-    ctx.check()
-    if cf_object_video.inspect(output) != clip:
-        raise JobError("A máscara ficou fora de sincronia com o vídeo.")
-    return [output]
+    return _matte_result(ctx, output, clip)
 
 
 def run_recolor(ctx, p, tier):
@@ -1876,6 +1894,11 @@ def build_registry():
         App("compare", "Comparar imagens", "Melhorar", "Antes e depois lado a lado.", "finish", run_compare,
             lambda t: [dict(id="before", type="files", label="Antes", accept="image", max=1, min=1),
                        dict(id="after", type="files", label="Depois", accept="image", max=1, min=1)], lane="cpu"),
+        App("matte-edit", "Retocar máscara", "Vídeo", "Pinte sobre a tomada e escolha em quais quadros aplicar cada traço.", "finish", run_matte_edit,
+            lambda t: [dict(id="video", type="files", label="Tomada original", accept="video", max=1, min=1),
+                       dict(id="mask", type="files", label="Máscara animada", accept="video", max=1, min=1),
+                       dict(id="strokes", type="hidden", default=[])],
+            lane="cpu", note="Use o pincel para incluir ou excluir áreas. A nova máscara é salva separadamente."),
         App("sam2", "Selecionar objeto", "Vídeo", "Desenhe uma caixa e acompanhe o objeto com uma máscara animada.", "finish", run_sam2,
             lambda t: [dict(id="video", type="files", label="Tomada original", accept="video", max=1, min=1),
                        dict(id="boxes", type="boxes", label="Objeto no primeiro quadro", max=1, default=[])],

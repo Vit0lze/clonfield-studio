@@ -1,7 +1,7 @@
 const { test } = require("@playwright/test");
 const { open, noErrorCard, expect } = require("./helpers.cjs");
 
-test("SAM 2.1 → VACE e Chroma com a mesma tomada e a mesma máscara", async ({page}) => {
+test("SAM 2.1 → VACE, Chroma, retoque com acompanhamento e Cinema", async ({page}) => {
   test.skip(!process.env.CF_SAM_CLIP, "Requer um MP4 curto com o objeto central e o ambiente real do SAM instalado");
   test.setTimeout(180000);
   const errors = await open(page, "#/apps/sam2");
@@ -29,6 +29,17 @@ test("SAM 2.1 → VACE e Chroma com a mesma tomada e a mesma máscara", async ({
   await expect(page).toHaveURL(/apps\/chroma$/);
   await expect(page.locator(".thumb video")).toHaveCount(2);
   await page.goBack();
+  await page.getByRole("button", {name:"Retocar máscara", exact:true}).click();
+  await expect(page.getByText(/Verde indica/)).toBeVisible({timeout:12000});
+  await page.getByRole("button", {name:"Excluir",exact:true}).click();
+  await page.getByRole("button", {name:"Até o fim"}).click();
+  await page.getByLabel("Acompanhar seleção").check();
+  const canvas = page.locator(".matte-editor canvas");
+  await canvas.evaluate(el => el.scrollIntoView({block:"center"}));
+  const area = await canvas.boundingBox();
+  await page.mouse.click(area.x + .295*area.width, area.y + .66*area.height);
+  await page.getByRole("button", {name:"Gerar",exact:true}).click();
+  await expect(page.locator(".matte-summary")).toBeVisible({timeout:12000});
   await page.getByRole("button", {name:"Ajustar cor em CPU"}).click();
   await expect(page).toHaveURL(/apps\/recolor$/);
   await expect(page.locator(".thumb video")).toHaveCount(2);

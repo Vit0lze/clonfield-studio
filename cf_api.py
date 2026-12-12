@@ -27,6 +27,9 @@ from starlette.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import cf_apps
+import cf_matte_edit
+import cf_matte_quality
+import cf_object_video
 import cf_registry as registry_mod
 import cf_search
 import cf_sizes
@@ -153,7 +156,8 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         used = (data.get("params") or {}).get("_asset_versions")
         if used:
             data["asset_versions"] = used  # which AssetRef version each a_/v_ id resolved to (provenance)
-        if job.app == "sam2" and job.status == "concluído":
+        if job.app in ("sam2", "matte-edit") and job.status == "concluído":
+            data["matte_review"] = (data.get("params") or {}).get("_matte_review")
             sources = job_media_ids(data.get("params") or {}, "video")
             if sources:
                 data["source_video_id"] = sources[0]
@@ -1251,7 +1255,7 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
             ids = [ids] if isinstance(ids, str) else ids
             if not isinstance(ids, list):
                 raise ValueError(f"{field['label']}: envie uma lista de arquivos.")
-            strict_inputs = app.id in ("chroma", "openjutsu", "sam2", "vace", "recolor") or app.id in cf_apps.wan.APP_IDS
+            strict_inputs = app.id in ("chroma", "openjutsu", "sam2", "vace", "recolor", "matte-edit") or app.id in cf_apps.wan.APP_IDS
             if strict_inputs and len(ids) > field["max"]:
                 raise ValueError(f"{field['label']}: envie até {field['max']} arquivo(s).")
             paths = []
@@ -1282,12 +1286,14 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         params = body.get("params") or {}
         if not isinstance(params, dict):
             raise ValueError("Informe os parâmetros em um objeto.")
-        if app.id in ("create", "frame", "openjutsu", "sam2", "vace", "recolor"):
+        if app.id in ("create", "frame", "openjutsu", "sam2", "vace", "recolor", "matte-edit"):
             params = {field["id"]: params[field["id"]] for field in app.fields(tier) if field["id"] in params}
         used = {}
         resolved = resolve_files(app, params, used)
         if app.id == "sam2":
-            cf_apps.cf_object_video.selection(resolved.get("boxes"))
+            cf_object_video.selection(resolved.get("boxes"))
+        if app.id == "matte-edit":
+            cf_matte_edit.validate(resolved["strokes"])
         if app.id == "vace":
             if not isinstance(resolved["prompt"], str) or not resolved["prompt"].strip() or not isinstance(resolved["negative"], str):
                 raise ValueError("Descreva o resultado esperado da edição.")
@@ -1432,6 +1438,34 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         return {"id": ident, "name": found.name, "kind": cf_jobs.KINDS.get(found.suffix.lower(), "file"),
                 "size": found.stat().st_size, "url": sign(found.relative_to(base).as_posix())}
 
+    async def matte_preview(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Informe os arquivos da tomada e da máscara.")
+        # Accept only exact version IDs and uploads, so a newer version cannot change the brush target.
+        paths = []
+        for key in ("video", "mask"):
+            ident = body.get(key)
+            if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}|v_[0-9a-f]{16}", ident):
+                raise ValueError("Escolha um arquivo enviado ou uma versão de vídeo.")
+            path = media_file(ident)
+            if path is None or cf_asset_graph.media_kind(path) != "video":
+                raise ValueError("Vídeo indisponível. Envie a tomada e a máscara novamente.")
+            paths.append(path)
+
+        def inspect_pair():
+            clip = cf_object_video.inspect(paths[0])
+            if cf_object_video.inspect(paths[1]) != clip:
+                raise ValueError("Use a mesma resolução, duração e taxa de quadros nos dois arquivos.")
+            if "frame" in body:
+                if type(body["frame"]) is not int or not 0 <= body["frame"] < clip.frames:
+                    raise ValueError("Quadro inválido para a tomada.")
+                return cf_matte_edit.preview_frame(paths, body["frame"])
+            review = cf_matte_quality.review(paths[1], clip, lambda: None, tracking=True)
+            return dict(width=clip.width, height=clip.height, **review)
+
+        return JSONResponse(await run_in_threadpool(inspect_pair), headers={"Cache-Control": "no-store"})
+
     async def upload_info(request):
         details = media_details(request.path_params["ident"])
         if details is None:
@@ -1547,6 +1581,16 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
 
         job = manager.submit("chroma-track", "Acompanhar caixa na tomada", params, "cpu", runner)
         return JSONResponse(public_job(job), 202)
+
+    async def matte_settings(request):
+        job = manager.get(request.path_params["id"])
+        if job is None or job.app != "matte-edit" or job.status != "concluído":
+            return JSONResponse({"detail": "Retoque não encontrado."}, 404)
+        try:
+            values = job_form_values("matte-edit", job.snapshot(0)["params"])
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, 410)
+        return JSONResponse({"job": public_job(job), "values": values}, headers={"Cache-Control": "no-store"})
 
     async def chroma_settings(request):
         job = manager.get(request.path_params["id"])
@@ -1944,6 +1988,7 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         Route(f"{PREFIX}/jobs", guard(create_job), methods=["POST"]),
         Route(f"{PREFIX}/jobs/{{id}}", guard(get_job)),
         Route(f"{PREFIX}/chroma/track", guard(chroma_track), methods=["POST"]),
+        Route(f"{PREFIX}/jobs/{{id}}/matte-settings", guard(matte_settings)),
         Route(f"{PREFIX}/jobs/{{id}}/chroma-settings", guard(chroma_settings)),
         Route(f"{PREFIX}/jobs/{{id}}/publish-chroma", guard(publish_chroma), methods=["POST"]),
         Route(f"{PREFIX}/jobs/{{id}}/openjutsu-settings", guard(openjutsu_settings)),
@@ -1955,6 +2000,7 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         Route(f"{PREFIX}/jobs/{{id}}/events", guard(job_events)),
         Route(f"{PREFIX}/jobs/{{id}}/cancel", guard(cancel_job), methods=["POST"]),
         Route(f"{PREFIX}/queue/clear", guard(clear_queue), methods=["POST"]),
+        Route(f"{PREFIX}/matte/preview", guard(matte_preview), methods=["POST"]),
         Route(f"{PREFIX}/uploads/{{ident}}", guard(upload_info)),
         Route(f"{PREFIX}/upload", guard(upload), methods=["POST"]),
         Route(f"{PREFIX}/import", guard(import_result), methods=["POST"]),
