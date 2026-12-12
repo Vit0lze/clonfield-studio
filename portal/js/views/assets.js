@@ -1,7 +1,7 @@
 // Ativos: mídia publicada com identidade e versões. Usar um ativo em um app passa a VERSÃO escolhida por referência (sem cópia).
 import { api, store } from "../api.js";
 import { h, icon, clear, toast, actionMenu, fmtBytes } from "../ui.js";
-import { sendTargets, prefillAsset } from "./app.js?v=109";
+import { sendTargets, prefillAsset } from "./app.js?v=110";
 
 const KIND_LABEL = { image: "imagem", video: "vídeo", audio: "áudio", character: "personagem" };
 const ACCEPT = { image: "image/*", character: "image/*", video: "video/*", audio: "audio/*" };

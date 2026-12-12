@@ -13,8 +13,9 @@ def graph(**changes):
     return vace.make_graph(**{**params, **changes})
 
 
-def test_white_is_replaced_and_same_mask_conditions_sampler():
-    nodes = graph()
+@pytest.mark.parametrize("reference", [False, True])
+def test_white_is_replaced_and_same_mask_conditions_sampler(reference):
+    nodes = graph(reference=reference)
 
     def inputs(link, kind, output=0):
         key, index = link
@@ -25,9 +26,19 @@ def test_white_is_replaced_and_same_mask_conditions_sampler():
     assert save["format"] == "mp4" and save["format.codec"] == "h264"
     video = inputs(save["video"], "CreateVideo")
     assert video["fps"] == 23.976
-    sampler = inputs(inputs(video["images"], "VAEDecode")["samples"], "KSampler")
+    samples = inputs(video["images"], "VAEDecode")["samples"]
+    if reference:
+        trim = inputs(samples, "TrimVideoLatent")
+        samples = trim["samples"]
+    sampler = inputs(samples, "KSampler")
     assert (sampler["steps"], sampler["cfg"], sampler["seed"]) == (20, 5.5, 0)
     control = inputs(sampler["latent_image"], "WanVaceToVideo", 2)
+    if reference:
+        assert inputs(trim["trim_amount"], "WanVaceToVideo", 3) is control
+        assert inputs(control["reference_image"], "LoadImage")["image"] == "reference.png"
+    else:
+        assert "reference_image" not in control
+        assert not any(n["class_type"] in {"TrimVideoLatent", "LoadImage"} for n in nodes.values())
     assert inputs(sampler["positive"], "WanVaceToVideo") is control
     assert inputs(sampler["negative"], "WanVaceToVideo", 1) is control
     assert (control["width"], control["height"], control["length"]) == (512, 288, 33)
@@ -49,14 +60,15 @@ def test_reject_incompatible_controls_without_rounding(changes):
         graph(**changes)
 
 
-def test_prepare_pins_verifies_and_uploads(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reference", [None, Path("prepared.png")])
+def test_prepare_pins_verifies_and_uploads(monkeypatch, tmp_path, reference):
     monkeypatch.setenv("CLONFIELD_COMFY_MODELS", str(tmp_path))
-    session, progress, nodes = Mock(), Mock(), graph()
+    session, progress, nodes = Mock(), Mock(), graph(reference=reference is not None)
     session.get.return_value.json.return_value = {n["class_type"]: {} for n in nodes.values()}
     fetch, verify = Mock(), Mock()
     monkeypatch.setattr(vace.cf_download, "fetch_hf", fetch)
     monkeypatch.setattr(vace.cf_download, "verify_weight", verify)
-    upload = Mock(side_effect=["a.mp4", "b.mp4"])
+    upload = Mock(side_effect=["a.mp4", "b.mp4", "c.png"])
     monkeypatch.setattr(vace, "upload_input", upload)
     expected = []
     for folder, repo, filename, revision, size, sha in vace.WEIGHTS:
@@ -65,14 +77,27 @@ def test_prepare_pins_verifies_and_uploads(monkeypatch, tmp_path):
         if folder != "diffusion_models":
             target.parent.mkdir()
             target.touch()
-    vace.prepare(session, nodes, progress, video="clip.mp4", mask="mask.mp4")
+    vace.prepare(session, nodes, progress, video="clip.mp4", mask="mask.mp4", reference=reference)
     fetch.assert_called_once()
     assert fetch.call_args.args == (vace.VACE[1], vace.VACE[2], expected[0].args[0])
     assert fetch.call_args.kwargs["revision"] == vace.VACE[3] != "main"
     assert verify.call_args_list == expected
-    assert upload.call_args_list == [call(session, "clip.mp4"), call(session, "mask.mp4")]
+    uploads = [call(session, "clip.mp4"), call(session, "mask.mp4")]
+    if reference is not None:
+        uploads.append(call(session, reference))
+        image, = [n for n in nodes.values() if n["class_type"] == "LoadImage"]
+        assert image["inputs"]["image"] == "c.png"
+    assert upload.call_args_list == uploads
     assert [n["inputs"]["file"] for n in nodes.values() if n["class_type"] == "LoadVideo"] == ["a.mp4", "b.mp4"]
     verify.side_effect = ValueError("SHA-256")
     with pytest.raises(ValueError, match="SHA-256"):
-        vace.prepare(session, nodes, None, video="clip.mp4", mask="mask.mp4")
-    assert upload.call_count == 2
+        vace.prepare(session, nodes, None, video="clip.mp4", mask="mask.mp4", reference=reference)
+    assert upload.call_args_list == uploads
+
+
+@pytest.mark.parametrize("enabled, reference", [(True, None), (False, "unexpected.png")])
+def test_reference_mismatch_fails_before_network(enabled, reference):
+    session = Mock()
+    with pytest.raises(ValueError, match="referência"):
+        vace.prepare(session, graph(reference=enabled), None, video="clip.mp4", mask="mask.mp4", reference=reference)
+    assert not session.mock_calls

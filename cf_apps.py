@@ -22,6 +22,8 @@ import cf_loras
 import cf_model_lab as lab
 import cf_bgremove as bgremove
 import cf_cast as cast
+import cf_vace_review
+import cf_camera_review
 import cf_character as character
 import cf_chroma as chroma
 import cf_compare as compare
@@ -1251,13 +1253,17 @@ def run_compare(ctx, p, tier):
     return [path]
 
 
-def _matte_result(ctx, output, clip):
+def _matte_result(ctx, video, output, clip):
     import cf_matte_quality
 
     ctx.check()
     if cf_object_video.inspect(output) != clip:
         raise JobError("A máscara ficou fora de sincronia com o vídeo.")
     report = cf_matte_quality.review(output, clip, ctx.check)
+    try:
+        report["movement"] = cf_camera_review.review(video, output, clip, ctx.check)
+    except (ValueError, OSError):
+        report["movement"] = {"detail": "Não foi possível medir o deslocamento."}
     ctx.job.update(params={**ctx.job.params, "_matte_review": report})
     return [output]
 
@@ -1269,7 +1275,7 @@ def run_matte_edit(ctx, p, tier):
     output = finish.output_path(ctx.out_dir, "mascara-retocada", ".mp4")
     clip = cf_object_video.inspect(video)
     cf_matte_edit.render(video, mask, output, p["strokes"], ctx.progress, ctx.check)
-    return _matte_result(ctx, output, clip)
+    return _matte_result(ctx, video, output, clip)
 
 
 def run_sam2(ctx, p, tier):
@@ -1287,15 +1293,34 @@ def run_sam2(ctx, p, tier):
             session.trust_env = False
             workflows.free_models(session)
         cf_sam2.run_isolated(video, output, box, clip.rate, ctx.progress, ctx.check)
-    return _matte_result(ctx, output, clip)
+    return _matte_result(ctx, video, output, clip)
+
+
+def _object_result(ctx, p, output, **metadata):
+    ctx.check()
+    job = getattr(ctx, "job", None)
+    if getattr(job, "app", None) not in ("vace", "recolor"):
+        return [output]
+    video, mask = Path(p["video"][0]), Path(p["mask"][0])
+    preview = finish.output_path(ctx.out_dir, "revisao-objeto", ".png")
+    files = [output]
+    try:
+        clip = cf_object_video.inspect(video)
+        rows = cf_vace_review.compare(video, mask, output, clip, preview, ctx.check)
+        metadata.update(rows=rows, preview_path=preview.relative_to(ctx.out_dir).as_posix())
+        files.append(preview)
+    except (ValueError, OSError):
+        metadata["detail"] = "Não foi possível comparar os quadros."
+    ctx.check()
+    job.update(params={**job.params, "_object_review": metadata})
+    return files
 
 
 def run_recolor(ctx, p, tier):
     ctx.progress(.1, desc="Ajustando a cor dentro da máscara")
     output = finish.output_path(ctx.out_dir, "matiz", ".mp4")
     cf_object_video.recolor(p["video"][0], p["mask"][0], output, p.get("degrees", -120), p.get("saturation", 1))
-    ctx.check()
-    return [output]
+    return _object_result(ctx, p, output, origin="color")
 
 
 def run_vace(ctx, p, tier):
@@ -1305,13 +1330,21 @@ def run_vace(ctx, p, tier):
     video, mask = Path(p["video"][0]), Path(p["mask"][0])
     clip = cf_object_video.inspect(video)
     width, height, frames = clip.model_size()
-    graph = cf_vace.make_graph(p["prompt"], p.get("negative", ""), width, height, frames, clip.rate,
-                               p.get("steps", 20), p.get("cfg", 5), p.get("seed", -1))
+    guide = p.get("_guidance")
+    if not isinstance(guide, cf_vace_review.Guidance):
+        guide = cf_vace_review.resolve(ENV["base"], p)
+    graph = cf_vace.make_graph(guide.prompt, p.get("negative", ""), width, height, frames, clip.rate,
+                               p.get("steps", 20), p.get("cfg", 5), p.get("seed", -1),
+                               reference=guide.image is not None)
     ctx.progress(.01, desc="Conferindo a máscara e o tempo dos quadros")
     with TemporaryDirectory(dir=ctx.out_dir) as temp:
+        reference = digest = None
+        if guide.image:
+            reference = Path(temp) / "reference.png"
+            digest = cf_vace_review.prepare_image(guide.image, reference, (width, height))
         source, matte = cf_object_video.aligned_inputs(video, mask, temp, clip)
         ctx.check()
-        job = workflows.run(graph, ctx.out_dir, ctx.progress, prepare=partial(cf_vace.prepare, video=source, mask=matte),
+        job = workflows.run(graph, ctx.out_dir, ctx.progress, prepare=partial(cf_vace.prepare, video=source, mask=matte, reference=reference),
                             title="Edição localizada · VACE", control=ctx.control, family="vace", stall=1800)
         files = collect_job(ctx, job)
         if len(files) != 1 or files[0].suffix.lower() != ".mp4":
@@ -1319,8 +1352,8 @@ def run_vace(ctx, p, tier):
         ctx.progress(.94, desc="Restaurando o exterior da máscara e o áudio")
         output = finish.output_path(ctx.out_dir, "vace", ".mp4")
         cf_object_video.composite(video, mask, files[0], output, clip)
-    ctx.check()
-    return [output]
+    return _object_result(ctx, p, output, origin=guide.origin, names=list(guide.names),
+                          reference_sha256=digest, seed=graph["17"]["inputs"]["seed"])
 
 
 def run_openjutsu(ctx, p, tier):
@@ -1914,6 +1947,8 @@ def build_registry():
             lambda t: [dict(id="video", type="files", label="Tomada original", accept="video", max=1, min=1),
                        dict(id="mask", type="files", label="Máscara animada", accept="video", max=1, min=1,
                             help="Branco edita, preto preserva. Use Selecionar objeto para criar esta máscara."),
+                       dict(id="reference", type="files", label="Referência visual (opcional)", accept="image", max=1, min=0,
+                            help="Use @nome na descrição para trazer a foto e o texto do Elenco. Uma imagem enviada aqui substitui a foto e mantém o texto."),
                        dict(id="prompt", type="textarea", label="Como a cena deve ficar", required=True, rows=3, default=""),
                        dict(id="negative", type="textarea", label="O que evitar", default="", advanced=True),
                        dict(id="steps", type="slider", label="Passos", min=1, max=50, step=1, default=20, advanced=True),

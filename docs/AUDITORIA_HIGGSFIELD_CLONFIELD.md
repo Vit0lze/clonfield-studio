@@ -118,3 +118,9 @@ Nos quadros 1, 9, 17, 25 e 33, o centro horizontal dos pixels vermelhos ficou em
 ## Etapa 2 · Edição de um objeto
 
 O [ensaio com a seleção do conversível](SELECAO_E_EDICAO_DE_OBJETOS.md) compara uma troca de cor em CPU e uma edição generativa com VACE 1.3B na mesma máscara do SAM 2.1. Os dois caminhos chegaram a uma saída em 832 × 480. A execução viabilizou edição localizada na T4. Ainda falta validar pessoas, oclusões, sequências longas e continuidade de identidade entre tomadas.
+
+### Veredito de produção do conversível
+
+**Reprovado como tomada final.** O carro avança sem um motorista visível, a arrancada tem pouco deslocamento relativo e a reação da pista molhada não convence. Esses problemas já aparecem na geração de origem. Comparar a estabilidade do brilho ou a quantidade de quadros diferentes não basta para aprovar uma ação.
+
+O [ensaio de referência visual](SELECAO_E_EDICAO_DE_OBJETOS.md#ensaio-com-e-sem-referência-na-t4) melhorou a proximidade da cor, mas a edição generativa ainda redesenha peças. A próxima avaliação da geração de base deve verificar a presença do motorista desde o quadro inicial, rotação das rodas coerente com o avanço, contato com a pista, reflexos e resposta da água durante toda a aceleração. Avaliar o original antes de gastar GPU em edição, interpolação ou ampliação.

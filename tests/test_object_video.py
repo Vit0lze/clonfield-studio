@@ -73,7 +73,8 @@ def test_color_uses_real_mask_without_gpu_and_rejects_empty_masks(tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
-async def test_vace_api_with_simulated_generation_and_real_composite(tmp_path, monkeypatch, asgi_loop_tick):
+@pytest.mark.parametrize("origin", ["text", "cast", "upload"])
+async def test_vace_api_with_simulated_generation_and_real_composite(tmp_path, monkeypatch, asgi_loop_tick, origin):
     import asyncio
     from pathlib import Path
     from httpx import ASGITransport, AsyncClient
@@ -86,6 +87,12 @@ async def test_vace_api_with_simulated_generation_and_real_composite(tmp_path, m
     captured = []
 
     def simulate_worker(graph, out_dir, progress, *, prepare, **_):
+        if origin != "text":
+            from PIL import Image
+            assert "Carro (azul)" in graph["14"]["inputs"]["text"]
+            assert graph["16"]["inputs"]["reference_image"] == ["21", 0]
+            with Image.open(prepare.keywords["reference"]) as image:
+                assert image.size == (160, 144)
         captured.append(graph["17"]["inputs"]["seed"])
         assert obj.inspect(prepare.keywords["video"]) == obj.inspect(prepare.keywords["mask"])
         folder = Path(out_dir) / "generated"
@@ -98,11 +105,19 @@ async def test_vace_api_with_simulated_generation_and_real_composite(tmp_path, m
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test/clonfield/api/",
                            headers={"Authorization": "Bearer t"}) as client:
         params = dict(prompt="Blue car", seed=-1)
+        if origin != "text":
+            import cf_cast
+            photo = Path(__file__).parent / "e2e/fixtures/portrait.png"
+            cf_cast.add(tmp_path, "Carro", "azul", str(photo))
+            params["prompt"] = "@Carro"
+            if origin == "upload":
+                ref, = (await client.post("upload", files={"files": (photo.name, photo.read_bytes(), "image/png")})).raise_for_status().json()
+                params["reference"] = [ref["id"]]
         for key in ("video", "mask"):
             file = clip(tmp_path / f"{key}.mp4", "black" if key == "mask" else "red", mask=key == "mask")
             upload, = (await client.post("upload", files={"files": (file.name, file.read_bytes(), "video/mp4")})).raise_for_status().json()
             params[key] = [upload["id"]]
-        for change in ({"cfg": 20}, {"steps": 2.4}, {"prompt": " "}, {"video": params["video"]*2}):
+        for change in ({"prompt": "@Inexistente"}, {"cfg": 20}, {"steps": 2.4}, {"prompt": " "}, {"video": params["video"]*2}):
             assert (await client.post("jobs", json=dict(app="vace", params={**params, **change}))).status_code == 400
         assert not captured
         done = (await client.post("jobs", json=dict(app="vace", params=params))).raise_for_status().json()
@@ -113,6 +128,14 @@ async def test_vace_api_with_simulated_generation_and_real_composite(tmp_path, m
         assert done["status"] == "concluído", done
         result, = done["results"]
         assert result["name"].startswith("vace-")
+        settings = (await client.get(f"jobs/{done['id']}/object-settings")).raise_for_status().json()["values"]
+        assert settings["seed"] == captured[0] and settings["video"][0]["id"] == params["video"][0]
+        assert [item["id"] for item in settings["reference"]] == params.get("reference", [])
+        review = done["object_review"]
+        assert review["seed"] == captured[0] and review["origin"] == origin
+        assert [row["frame"] for row in review["rows"]] == [1, 6, 10]
+        assert "preview_url" in review and "preview_path" not in review
         made = (await client.post("assets", json={"from": {"result": result["path"]},
                                                  "job_id": done["id"]})).raise_for_status().json()
         assert made["version"]["recipe"]["params"]["seed"] == captured[0] >= 0
+        assert "preview_path" not in made["version"]["recipe"]["object_review"]

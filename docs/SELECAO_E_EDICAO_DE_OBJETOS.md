@@ -2,7 +2,7 @@
 
 Em **Apps → Selecionar objeto**, envie um MP4 curto e desenhe uma caixa justa ao redor de um único objeto no primeiro quadro. Gere a máscara e confira se a silhueta acompanha o objeto. A caixa é usada uma vez. O modelo SAM 2.1 Tiny acompanha os quadros seguintes. Se o objeto sair do quadro ou ficar oculto, confira a máscara antes de gastar GPU.
 
-Os três botões da máscara levam o original e a máscara para a próxima ferramenta.
+As três ações abaixo levam o original e a máscara para a próxima ferramenta.
 
 | Ação | Efeito |
 | --- | --- |
@@ -72,3 +72,29 @@ O pincel gera uma máscara binária. Entradas com transparência gradual são co
 Excluímos as duas rodas, o para-brisa e a faixa superior dos bancos com quatro traços que acompanham a máscara do SAM por 33 quadros. Aplicamos novamente −120° de matiz. Na região removida da seleção, a diferença absoluta média RGB em relação à tomada original caiu de 11,34 para 2,08 níveis em 255. A medida cobre apenas os pixels protegidos, com limiar de 128 no canal vermelho da máscara decodificada. Não é uma nota geral de qualidade. O modelo de movimento foi testado nesta cena de perfil.
 
 Arquivos locais do teste incluem a [comparação](../outputs/matte/compare.mp4), a [tomada corrigida](../outputs/matte/protected.mp4), a [máscara](../outputs/matte/fixed.mp4) e os [traços normalizados](../outputs/matte/strokes.json). O portal numera quadros a partir de 1. O JSON começa em 0 e inclui os dois extremos do intervalo.
+
+## Guiar uma edição com uma foto
+
+Em **Editar objeto**, descreva a cena completa. Para usar uma foto do Elenco, escreva `@nome` ou clique na miniatura. A primeira menção inclui a descrição e as seguintes repetem apenas o nome. Para escrever um arroba literal, use `@@`. Se dois nomes trouxerem fotos, envie uma imagem em **Referência visual** para escolher a aparência desejada. O envio manual tem prioridade sobre as fotos do Elenco e mantém as descrições.
+
+A referência deve ser uma imagem estática de até 24 megapixels. O Studio ajusta a orientação, preserva a proporção e preenche margens e transparência com cinza. O VACE recebe a imagem como guia. O fluxo remove os quadros latentes da referência antes de decodificar o vídeo. A foto pode influenciar a forma e a textura do objeto. Use a edição de matiz para mudanças de cor que precisam conservar a geometria.
+
+**Reabrir edição** recupera os parâmetros, a seed do VACE e os arquivos disponíveis. Confira o Elenco antes de gerar novamente, pois os nomes são consultados a cada geração. O registro da edição salva a origem da referência e o SHA-256 dos pixels RGB preparados quando há uma imagem.
+
+### Como conferir o resultado
+
+- A revisão da máscara estima o deslocamento do fundo visível, do centro da seleção e da seleção em relação ao fundo, entre o primeiro e o último quadro. Cada par indica movimento horizontal e vertical em pixels. Pouca textura ou movimentos divergentes podem impedir a medição. Essa estimativa não reconstrói o movimento da câmera em 3D.
+- Em **Comparar antes e depois**, confira o início, o meio e o fim. Uma tomada de dois quadros mostra duas linhas. A diferença absoluta média dos canais RGB é calculada separadamente dentro e fora da máscara, com limiar 128. A compressão pode mudar pixels mesmo nas áreas protegidas. As amostras não medem identidade nem descartam cintilação entre os quadros.
+
+### Ensaio com e sem referência na T4
+
+Usamos o mesmo conversível, máscara inicial do SAM, prompt, seed 4351, CFG 5 e 20 passos nas duas execuções do VACE 1.3B. A referência foi o primeiro quadro da versão azul com retoque de máscara em CPU. Só esse quadro foi enviado como imagem. A versão completa em CPU serviu como alvo de comparação alinhado à tomada. A máscara da composição foi binarizada em cinza a 128.
+
+| VACE | Erro RGB dentro da seleção contra o alvo azul | Erro RGB fora contra a tomada original |
+| --- | ---: | ---: |
+| Apenas texto | 37,54 | 1,10 |
+| Texto e foto | 22,65 | 1,10 |
+
+A foto aproximou os pixels do alvo em 33 de 33 quadros, com queda de 39,7% na média interna. O resultado ainda muda o para-brisa, o interior e os detalhes das rodas. Para esta troca de pintura, a versão com matiz e máscara retocada preserva melhor as peças. A imagem de guia veio da própria tomada, condição favorável que não testa identidade entre cenas.
+
+Confira a [comparação em quatro painéis](../outputs/identity/compare.mp4), o [quadro central](../outputs/identity/compare.jpg), a [folha a 30 fps](../outputs/identity/vace-30fps.jpg) e os [valores por quadro](../outputs/identity/metrics.json). A saída nativa tem 33 quadros em 832 × 480 a 16 fps. A folha repete quadros para amostrar a 30 fps. Os arquivos locais ficam fora do Git.

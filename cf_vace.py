@@ -17,7 +17,7 @@ VACE = ("diffusion_models", "Comfy-Org/Wan-2.1", "split_files/diffusion_models/w
 WEIGHTS = (VACE, TEXT_ENCODER, VAE_21)
 
 
-def make_graph(prompt, negative, width, height, frames, fps, steps, cfg, seed):
+def make_graph(prompt, negative, width, height, frames, fps, steps, cfg, seed, *, reference=False):
     width = integer_control(width, "Largura", 16, 16384)
     height = integer_control(height, "Altura", 16, 16384)
     frames = integer_control(frames, "Quadros", 1, 16384)
@@ -31,7 +31,7 @@ def make_graph(prompt, negative, width, height, frames, fps, steps, cfg, seed):
     def node(kind, **inputs):
         return {"class_type": kind, "inputs": inputs}
 
-    return {
+    graph = {
         "1": node("LoadVideo", file="video.mp4"),
         "2": node("LoadVideo", file="mask.mp4"),
         "3": node("GetVideoComponents", video=["1", 0]),
@@ -59,10 +59,19 @@ def make_graph(prompt, negative, width, height, frames, fps, steps, cfg, seed):
         "19": node("CreateVideo", images=["18", 0], fps=float(fps)),
         "20": node("SaveVideo", video=["19", 0], filename_prefix="ClonField/VACE", format="mp4", **{"format.codec": "h264"}),
     }
+    if reference:
+        graph["21"] = node("LoadImage", image="reference.png")
+        graph["16"]["inputs"]["reference_image"] = ["21", 0]
+        # WanVaceToVideo prepends reference latents and reports their count on output 3.
+        graph["22"] = node("TrimVideoLatent", samples=["17", 0], trim_amount=["16", 3])
+        graph["18"]["inputs"]["samples"] = ["22", 0]
+    return graph
 
 
-def prepare(session, graph, progress, *, video, mask):
-    """Verify pinned weights before uploading the two aligned MP4s in place."""
+def prepare(session, graph, progress, *, video, mask, reference=None):
+    """Verify pinned weights before uploading aligned MP4s and an optional reference PNG."""
+    if ("21" in graph) != (reference is not None):
+        raise ValueError("A imagem de referência deve corresponder à configuração do fluxo VACE.")
     require_nodes(session, graph)
     root = Path(os.environ.get("CLONFIELD_COMFY_MODELS", "/content/ComfyUI/models"))
     for index, (folder, repo, filename, revision, size, sha) in enumerate(WEIGHTS):
@@ -77,6 +86,9 @@ def prepare(session, graph, progress, *, video, mask):
             progress(0.1, desc=f"Verificando {target.name} ({index + 1}/{len(WEIGHTS)})")
         cf_download.verify_weight(target, size, sha)
     if progress:
-        progress(0.12, desc="Enviando vídeo e máscara ao ComfyUI")
+        inputs = "vídeo, máscara e referência" if reference is not None else "vídeo e máscara"
+        progress(0.12, desc=f"Enviando {inputs} ao ComfyUI")
     graph["1"]["inputs"]["file"] = upload_input(session, video)
     graph["2"]["inputs"]["file"] = upload_input(session, mask)
+    if reference is not None:
+        graph["21"]["inputs"]["image"] = upload_input(session, reference)

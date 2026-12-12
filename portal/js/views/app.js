@@ -8,7 +8,7 @@ import { favFirst, starButton, isFav } from "../favs.js";
 import { hideAdult } from "../adult.js";
 import { h, icon, clear, seg, dropdown, actionMenu, appGlyph, reconcile, bareUrl, slider, switchRow, field, toast, illustration, posterEl, artFor, fmtClock, fmtBytes } from "../ui.js";
 
-export const SEND_TO = { image: ["upscale", "look", "frame", "animate", "edit", "relight", "compare", "chroma", "openjutsu"], video: ["sam2", "vace", "recolor", "clip", "still", "board", "seedvr2", "chroma", "openjutsu"] };
+export const SEND_TO = { image: ["upscale", "look", "frame", "animate", "edit", "relight", "compare", "chroma", "openjutsu", "vace"], video: ["sam2", "vace", "recolor", "clip", "still", "board", "seedvr2", "chroma", "openjutsu"] };
 const NAME_LIMITS = { image: "imagem", video: "vídeo" };
 
 // «Usar em»: the apps that take this kind of media (shared with the Ativos screen).
@@ -89,13 +89,15 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
   const root = h("div", { class: "view" });
   if (!app) { root.append(h("div", { class: "empty" }, illustration("error"), h("h3", null, "App não encontrado"), h("a", { class: "btn", href: "#/apps" }, "Ver todos os apps"))); return { el: root }; }
 
-  const settingsName = app.id === "matte-edit" ? "matte-settings" : app.id === "openjutsu" ? "openjutsu-settings" : "chroma-settings";
+  const settingsName = ["vace", "recolor"].includes(app.id) ? "object-settings" : app.id === "matte-edit" ? "matte-settings" : app.id === "openjutsu" ? "openjutsu-settings" : "chroma-settings";
   const takeSettings = app.id === "create" ? "image-settings" : "wan-settings";
   const reopenPath = chromaJobId && Number.isInteger(takeOrdinal) && takeOrdinal > 0
     ? `/jobs/${encodeURIComponent(chromaJobId)}/${takeSettings}/${takeOrdinal}`
     : chromaJobId ? `/jobs/${encodeURIComponent(chromaJobId)}/${settingsName}`
     : chromaVersionId ? `/assets/versions/${encodeURIComponent(chromaVersionId)}/${settingsName}` : null;
   const reopened = reopenPath ? await api.get(reopenPath) : null;
+  if (reopened?.job?.app && reopened.job.app !== app.id) throw new Error("Abra a edição no aplicativo de origem.");
+  if (reopened?.job?.object_review?.names?.length) toast("Ao gerar, as menções usam o Elenco atual. Confira as fotos e descrições.");
   const prefill = reopened?.values || store.takePrefill(app.id);
   const values = {};
   for (const f of app.fields) values[f.id] = structuredClone(prefill[f.id] ?? f.default ?? (f.type === "files" || f.type === "loras" || f.type === "lights" || f.type === "boxes" ? [] : ""));
@@ -230,7 +232,8 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
             const at = input.selectionStart ?? input.value.length, pad = at > 0 && !/\s$/.test(input.value.slice(0, at)) ? " " : "";
             input.setRangeText(`${pad}@${c.name} `, at, input.selectionEnd ?? at, "end");
             values[f.id] = input.value; input.focus(); rerun();
-          } }, `@${c.name}`));
+          } }, app.id === "vace" && c.image
+            ? h("img", { src: api.url(c.image), alt: "", width: 26, height: 26, loading: "lazy" }) : null, `@${c.name}`));
         }).catch(() => {});
         return field(f.label, h("div", null, input, chips), f.help);
       }
@@ -748,8 +751,8 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       h("div", { class: "actions" }, first && !["sam2", "matte-edit"].includes(app.id) && (!review || openjutsu) ? sendMenu(first, first.original ? stateFor(job, first.original).resultJobId : job.id) : null,
         app.id === "storyboard" ? shotsMenu(results, job.id) : null,
         downloadable ? h("a", { class: "btn sm", href: api.url(downloadable.url), download: downloadable.name }, icon("download", "sm"), "Baixar") : null,
-        ["chroma", "openjutsu"].includes(app.id) && job.id !== chromaJobId
-          ? h("a", { class: "btn sm primary", href: `#/apps/${app.id}/edit/${job.id}` }, app.id === "chroma" ? "Editar ajustes desta composição" : "Reabrir ajustes desta troca")
+        ["chroma", "openjutsu", "vace", "recolor"].includes(app.id) && job.id !== chromaJobId
+          ? h("a", { class: "btn sm primary", href: `#/apps/${app.id}/edit/${job.id}` }, app.id === "chroma" ? "Editar ajustes desta composição" : app.id === "openjutsu" ? "Reabrir ajustes desta troca" : "Reabrir edição")
           : h("button", { class: "btn sm primary", type: "button", onclick: () => run() }, icon("refresh", "sm"), "Gerar de novo"))));
   }
   function videoReview(job, result, matteResult, openjutsu) {
@@ -928,12 +931,34 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       if (report) actions.append(h("p", {class:"matte-summary hint"}, report.issues.length
         ? `Confira ${report.issues.length} de ${report.frames} quadros. Primeiro aviso no quadro ${report.issues[0].frame + 1} · ${report.issues[0].reason}.`
         : `${report.frames} quadros sem falhas de cobertura ou saltos detectados. Confira as bordas da seleção.`));
+      const motion = report?.movement;
+      if (motion) {
+        const pair = key => [motion[key + "_dx"], motion[key + "_dy"]].map(n => Math.round(n)).join(", ");
+        actions.append(h("p", {class:"movement-summary hint"}, motion.detail ||
+          `Do primeiro ao último quadro · fundo (${pair("background")}) px · seleção (${pair("subject")}) px · seleção em relação ao fundo (${pair("relative")}) px. Valores positivos indicam direita e baixo, nessa ordem.`));
+      }
       if (app.id === "matte-edit" && job.id !== chromaJobId) {
         actions.append(h("a", { class: "btn sm", href: `#/apps/matte-edit/edit/${job.id}` }, "Reabrir traços"));
       }
       actions.append(button(app.id === "sam2" ? "Retocar máscara" : "Usar como nova máscara", "matte-edit"));
       actions.append(button("Editar objeto com VACE", "vace"), button("Ajustar cor em CPU", "recolor"), button("Trocar fundo com esta máscara", "chroma"));
     } else if (["vace", "recolor"].includes(app.id)) {
+      const review = job.object_review;
+      if (review) {
+        const origin = {cast:"Foto do Elenco", upload:"Imagem enviada", text:"Somente texto", color:"Ajuste de cor"};
+        const value = n => n == null ? "sem área" : n.toFixed(2);
+        actions.append(h("details", {class:"wan-anchor-review object-review"},
+          h("summary", null, "Comparar antes e depois"),
+          h("p", {class:"hint"}, [origin[review.origin], ...(review.names || []).map(name => "@" + name),
+            review.seed != null ? `Seed ${review.seed}` : null].filter(Boolean).join(" · ")),
+          review.detail ? h("p", {class:"hint"}, review.detail) : null,
+          review.preview_url ? h("figure", null, h("img", {src:api.url(review.preview_url), loading:"lazy",
+            alt:"Quadros em ordem temporal, com original à esquerda e edição à direita"}),
+            h("figcaption", null, "Original à esquerda · edição à direita")) : null,
+          h("ul", null, (review.rows || []).map(row => h("li", null,
+            `Quadro ${row.frame} · dentro da máscara ${value(row.inside)} · fora ${value(row.outside)}`))),
+          review.rows ? h("p", {class:"hint"}, "Diferença média RGB de 0 a 255 nos quadros acima. Zero indica pixels iguais. A compressão também altera os valores.") : null));
+      }
       actions.append(button("Salvar nos Ativos e abrir Cinema", "cinema"));
     }
     return actions;

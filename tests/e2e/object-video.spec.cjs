@@ -18,11 +18,14 @@ test("SAM 2.1 → VACE, Chroma, retoque com acompanhamento e Cinema", async ({pa
   await page.getByRole("button", {name:"Gerar",exact:true}).click();
   const edit = page.getByRole("button", {name:"Editar objeto com VACE"});
   await expect(edit).toBeVisible({timeout: 130000});
+  await expect(page.locator(".movement-summary")).toBeVisible();
   await edit.click();
   await expect(page).toHaveURL(/apps\/vace$/);
   await expect(page.locator(".thumb video")).toHaveCount(2);
   await expect(page.getByRole("button", {name:"Gerar",exact:true})).toBeDisabled();
   await page.locator("textarea").first().fill("Blue car");
+  await page.locator('input[data-upload-field="reference"]').setInputFiles(require.resolve("./fixtures/portrait.png"));
+  await expect(page.locator(".thumb img")).toHaveCount(1);
   await expect(page.getByRole("button", {name:"Gerar",exact:true})).toBeEnabled();
   await page.goBack();
   await page.getByRole("button", {name:"Trocar fundo com esta máscara"}).click();
@@ -44,6 +47,12 @@ test("SAM 2.1 → VACE, Chroma, retoque com acompanhamento e Cinema", async ({pa
   await expect(page).toHaveURL(/apps\/recolor$/);
   await expect(page.locator(".thumb video")).toHaveCount(2);
   await page.getByRole("button", {name:"Gerar",exact:true}).click();
+  await page.locator(".object-review summary").click({timeout:20000});
+  await expect(page.locator(".object-review li")).toHaveCount(3);
+  await expect.poll(() => page.locator(".object-review img").evaluate(el => el.naturalWidth)).toBeGreaterThan(0);
+  await page.getByRole("link", {name:"Reabrir edição"}).click();
+  await expect(page).toHaveURL(/apps\/recolor\/edit\//);
+  await expect(page.locator(".thumb video")).toHaveCount(2);
   await page.getByRole("button", {name:"Salvar nos Ativos e abrir Cinema"}).click({timeout:20000});
   await expect(page).toHaveURL(/#\/cinema$/);
   await noErrorCard(page);

@@ -27,6 +27,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 import cf_apps
+import cf_vace_review
 import cf_matte_edit
 import cf_matte_quality
 import cf_object_video
@@ -161,6 +162,15 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
             sources = job_media_ids(data.get("params") or {}, "video")
             if sources:
                 data["source_video_id"] = sources[0]
+        if job.app in ("vace", "recolor") and job.status == "concluído":
+            review = dict((data.get("params") or {}).get("_object_review") or {})
+            path = review.pop("preview_path", None)
+            image = next((r for r in data["results"] if r["path"] == path and r["kind"] == "image"), None)
+            if image:
+                review["preview_url"] = image["url"]
+                data["results"].remove(image)
+            if review:
+                data["object_review"] = review
         if job.app == "chroma":
             data["source_video_id"] = (data.get("params") or {}).get("_chroma_source")
             data["source_video_offset"] = ((data.get("params") or {}).get("_chroma_timing") or {}).get("source_picture_start", 0)
@@ -1231,6 +1241,8 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         return cf_storyboard.validate_plan(plan, names)
 
     async def prepare_job_inputs(app, params, resolved):
+        if app.id == "vace":
+            resolved["_guidance"] = cf_vace_review.resolve(base, resolved)
         if app.id == "storyboard":
             resolved["shot_plan"] = params["shot_plan"] = await prepare_storyboard(params)
         if app.id == "audio" and resolved.get("reprompt"):
@@ -1582,6 +1594,16 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         job = manager.submit("chroma-track", "Acompanhar caixa na tomada", params, "cpu", runner)
         return JSONResponse(public_job(job), 202)
 
+    async def object_settings(request):
+        job = manager.get(request.path_params["id"])
+        if job is None or job.app not in ("vace", "recolor") or job.status != "concluído":
+            return JSONResponse({"detail": "Edição não encontrada."}, 404)
+        try:
+            values = job_form_values(job.app, job.snapshot(0)["params"])
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, 410)
+        return JSONResponse({"job": public_job(job), "values": values}, headers={"Cache-Control": "no-store"})
+
     async def matte_settings(request):
         job = manager.get(request.path_params["id"])
         if job is None or job.app != "matte-edit" or job.status != "concluído":
@@ -1785,6 +1807,8 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         params = {k: v for k, v in (job.params or {}).items() if k not in ("run", "_asset_versions")}
         run = (job.params or {}).get("run")
         recipe = dict(params=params)
+        if job.app in ("vace", "recolor") and "_object_review" in params:
+            recipe["object_review"] = {k: v for k, v in params.pop("_object_review").items() if k != "preview_path"}
         versions = (job.params or {}).get("_asset_versions")
         if versions:
             recipe["asset_versions"] = versions
@@ -1988,6 +2012,7 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         Route(f"{PREFIX}/jobs", guard(create_job), methods=["POST"]),
         Route(f"{PREFIX}/jobs/{{id}}", guard(get_job)),
         Route(f"{PREFIX}/chroma/track", guard(chroma_track), methods=["POST"]),
+        Route(f"{PREFIX}/jobs/{{id}}/object-settings", guard(object_settings)),
         Route(f"{PREFIX}/jobs/{{id}}/matte-settings", guard(matte_settings)),
         Route(f"{PREFIX}/jobs/{{id}}/chroma-settings", guard(chroma_settings)),
         Route(f"{PREFIX}/jobs/{{id}}/publish-chroma", guard(publish_chroma), methods=["POST"]),

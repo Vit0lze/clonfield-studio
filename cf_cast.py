@@ -2,7 +2,7 @@
 
 A character has a name, a short description and, optionally, a reference picture. In a prompt, `@Marina` becomes "Marina (the description)" the
 first time and plain "Marina" afterwards; when the app takes reference images (an image model with reference slots), the picture of every
-mentioned character is added as a reference, in the order they are mentioned, up to the free slots. Video apps get the description only.
+mentioned character is added as a reference, in the order they are mentioned, up to the free slots. VACE accepts one picture. Other video apps get the description only.
 `@@` writes a literal `@`. A mention of someone who is not in the cast is refused with the reason, so a typo never reaches the model as "@Marnia".
 
 Idea from OpenField's Cast (github.com/wexloops/openfield, MIT); this implementation is the Studio's own. Pure CPU code, tested with real images.

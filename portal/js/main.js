@@ -4,7 +4,7 @@ purgeLegacyCovers();
 import { connectView } from "./views/connect.js";
 import { homeView } from "./views/home.js?v=1";
 import { appsView } from "./views/apps.js";
-import { appView } from "./views/app.js?v=109";
+import { appView } from "./views/app.js?v=110";
 import { modelDetail } from "./views/models.js";
 import { libraryView } from "./views/library.js";
 import { historyView } from "./views/history.js?v=1";
@@ -13,7 +13,7 @@ import { systemView } from "./views/system.js";
 import { chatView } from "./views/chat.js";
 import { capabilitiesView } from "./views/capabilities.js";
 import { castView } from "./views/cast.js";
-import { assetsView } from "./views/assets.js?v=112";
+import { assetsView } from "./views/assets.js?v=113";
 import { cinemaView } from "./views/cinema.js?v=111";
 import { flowsView } from "./views/flows.js?v=99";
 import { loadFavs } from "./favs.js";
@@ -79,7 +79,7 @@ async function route() {
       const [, , action, ident, ordinal] = parts;
       const canReopen = ["chroma", "openjutsu"].includes(arg);
       const take = ["create", "text2video", "animate", "flf2v"].includes(arg) && /^\d+$/.test(ordinal || "") ? Number(ordinal) : null;
-      const job = (canReopen || arg === "matte-edit" || (Number.isSafeInteger(take) && take > 0)) && action === "edit" ? ident : null;
+      const job = (canReopen || ["matte-edit", "vace", "recolor"].includes(arg) || (Number.isSafeInteger(take) && take > 0)) && action === "edit" ? ident : null;
       const version = canReopen && action === "version" ? ident : null;
       next = arg ? await appView(arg, navigate, job, version, take) : await appsView();
     }
