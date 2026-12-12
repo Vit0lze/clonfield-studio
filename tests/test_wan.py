@@ -13,7 +13,7 @@ import cf_wan as wan
 COMFY_TAG = "v0.44.0"
 RAW = "https://raw.githubusercontent.com/{repo}/{rev}/{path}"
 SOURCES = {  # node class -> file in the ComfyUI repo at COMFY_TAG
-    "nodes.py": ["CLIPLoader", "VAELoader", "UNETLoader", "CLIPTextEncode", "KSampler", "KSamplerAdvanced", "VAEDecode", "LoadImage"],
+    "nodes.py": ["CLIPLoader", "VAELoader", "UNETLoader", "CLIPTextEncode", "KSampler", "KSamplerAdvanced", "VAEDecode", "VAEDecodeTiled", "LoadImage"],
     "comfy_extras/nodes_model_advanced.py": ["ModelSamplingSD3"],
     "comfy_extras/nodes_wan.py": ["WanImageToVideo", "Wan22ImageToVideoLatent"],
     "comfy_extras/nodes_hunyuan.py": ["EmptyHunyuanLatentVideo"],
@@ -326,3 +326,18 @@ def test_cached_weights_report_verification_before_upload(tmp_path, monkeypatch)
     wan.prepare(None, {}, lambda f, desc: reports.append((f, desc)), image=None)
     assert 0 < reports[0][0] < reports[1][0] < .08
     assert "high.gguf (1/2)" in reports[0][1] and "low.gguf (2/2)" in reports[1][1]
+
+
+@needs_net
+def test_hd_decode_on_t4_uses_supported_tiles(sources):
+    def build(vram):
+        return wan.make_graph("a14b-q4", wan.IMAGE_MODE, "foto.png", "Uma gota cai na água.", "",
+                              "Personalizado", 2, 16, 4, 1, 4351, 1280, 720, vram_gb=vram, fast=True)
+
+    graph = build(14.6)
+    first, second = wan.split_a14b(graph)
+    assert "8" not in first
+    assert second["8"]["class_type"] == "VAEDecodeTiled"
+    assert set(second["8"]["inputs"]) <= sources["VAEDecodeTiled"]
+    assert second["8"]["inputs"]["samples"] == ["4", 0]
+    assert build(24)["8"]["class_type"] == "VAEDecode"

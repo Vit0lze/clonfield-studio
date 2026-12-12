@@ -240,7 +240,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       return field(f.label, input, f.help);
     }
     if (f.type === "number") {
-      const input = h("input", { class: "input mono", type: "number", value: values[f.id], oninput: () => { values[f.id] = Number(input.value); } });
+      const input = h("input", { class: "input mono", type: "number", value: values[f.id], oninput: () => { values[f.id] = Number(input.value); if (app.id === "animate" && ["width", "height"].includes(f.id)) rerun(); } });
       binders[f.id] = v => { values[f.id] = v; input.value = v; };
       return field(f.label, input, f.help);
     }
@@ -248,7 +248,32 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       const options = favFirst(f.options, "upscaler", o => `embutido:${o.value}`).map(o => o.fav_kind ? { ...o, fav: () => starButton(o.fav_kind, `embutido:${o.value}`, { title: o.label }) } : o);
       const pick = dropdown(options, values[f.id], v => { values[f.id] = v; if (TUNING.has(f.id)) markManual(); rerun(); }, { label: f.label });
       binders[f.id] = v => { values[f.id] = v; pick.set(v); };
-      return field(f.label, pick, f.help);
+      const row = field(f.label, pick, f.help);
+      if (app.id === "animate" && f.id === "size") {
+        const notice = h("span", { class: "hint", role: "status" });
+        const hd = h("div", { class: "row", style: { flexWrap: "wrap" } });
+        const profiles = [[1280, "16:9"], [1248, "26:15"]];
+        for (const [width, ratio] of profiles) {
+          hd.append(h("button", { type: "button", class: "btn sm", onclick: () => {
+            for (const [key, value] of Object.entries({ size: "Personalizado", width, height: 720, seconds: 2, fps: 16, fast: true })) {
+              binders[key](value);
+            }
+            rerun();
+          } }, `${ratio} · ${width} × 720`));
+        }
+        row.append(hd, notice);
+        refresh.push(() => {
+          const custom = values.size === "Personalizado";
+          hd.hidden = values.model !== "a14b-q4";
+          notice.hidden = hd.hidden && !custom;
+          const dimensions = custom ? `${values.width} × ${values.height} px. ` : "";
+          const incompatible = custom && !values.model?.startsWith("a14b-") && (values.width % 32 || values.height % 32);
+          notice.textContent = dimensions + (incompatible
+            ? "Este modelo exige múltiplos de 32. Escolha outra proporção."
+            : hd.hidden ? "" : "Os atalhos HD aplicam 2 s a 16 fps com LightX2V. Use a proporção da foto para evitar cortes. Testado em L4. Na T4, prefira 832 × 480.");
+        });
+      }
+      return row;
     }
     if (f.type === "slider") {
       const out = h("span", { class: "mono dim" });
@@ -258,7 +283,18 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       if (f.models && !f.manual) refresh.push(() => { sliderField.hidden = !f.models.includes(values.model); });
       return sliderField;
     }
-    if (f.type === "switch") return switchRow(f.label, values[f.id], v => { values[f.id] = v; rerun(); });  // rerun refreshes the «Falta:» line and the button
+    if (f.type === "switch") {
+      const toggle = switchRow(f.label, values[f.id], v => { values[f.id] = v; rerun(); });
+      if (app.id === "animate" && f.id === "fast") {
+        const input = toggle.querySelector("input");
+        binders.fast = v => { values.fast = input.checked = v; };
+        refresh.push(() => {
+          toggle.hidden = !values.model?.startsWith("a14b-");
+          if (toggle.hidden) binders.fast(false);
+        });
+      }
+      return toggle;
+    }
     if (f.type === "set") return setControl(f);
     if (f.type === "model") return modelControl(f);
     if (f.type === "seg") {

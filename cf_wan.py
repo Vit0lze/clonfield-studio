@@ -7,8 +7,8 @@ Sources (all real, checked against the Hugging Face API by tests/test_wan.py):
 Graph shapes follow the official ComfyUI Wan 2.2 templates (docs.comfy.org/tutorials/video/wan/wan2_2): the 5B model is one
 sampler; the A14B model is TWO samplers over two weight files (high-noise steps first, low-noise steps after).
 
-STATE: graphs ACCEPTED by a real ComfyUI 0.44.0 on CPU with ComfyUI-GGUF (POST /prompt validation, tests/test_comfy_real.py) and checked against its source. Nothing here has generated a video on a GPU: speed, VRAM peak (an A14B Q6_K file is 12 GB, two of them), quality and the
-conservative size limits below are NOT measured (BLOQUEADO_GPU).
+GPU results for specific configurations are recorded in docs/MATRIZ_VIDEO_T4.md.
+The pixel limits are estimates. They do not guarantee that a particular workflow fits.
 """
 
 import os
@@ -259,6 +259,10 @@ def make_graph(model_key, mode, image, prompt, negative, size, seconds, fps, ste
                           return_with_leftover_noise="disable")
         latent = ["4", 0]
     graph["8"] = node("VAEDecode", vae=["39", 0], samples=latent)
+    if model_key == "a14b-q4" and fast and mode == IMAGE_MODE and width * height > 832 * 480 and vram_gb < 24:
+        # Keep the full-resolution decode from materializing all activations at once.
+        graph["8"] = node("VAEDecodeTiled", vae=["39", 0], samples=latent, tile_size=512,
+                          overlap=64, temporal_size=32, temporal_overlap=8)
     graph["57"] = node("CreateVideo", images=["8", 0], fps=int(fps))
     graph["58"] = node("SaveVideo", video=["57", 0], filename_prefix="ClonField/Wan", format="mp4", **{"format.codec": "h264"})
     return graph

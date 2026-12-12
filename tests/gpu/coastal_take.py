@@ -62,7 +62,7 @@ def generate(stage, folder):
     print(target, round(time.monotonic() - start, 2), "s")
 
 
-def review(folder, *, wide=False):
+def review(folder, *, wide=False, size=None):
     import cf_finish
     import cf_loop
     import cf_refine
@@ -70,6 +70,8 @@ def review(folder, *, wide=False):
 
     video, still = folder / "wan.mp4", folder / "flux.png"
     plan = dict(PLAN, width=832, height=480) if wide else PLAN
+    if size is not None:
+        plan = dict(PLAN, width=size[0], height=size[1])
     audit = cf_finish.compare_video_delivery(video, plan)
     if audit["status"] != "ok":
         raise SystemExit(f"Entrega fora do plano {audit}")

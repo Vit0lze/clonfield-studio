@@ -18,7 +18,10 @@ import cf_workflows as workflows
 import requests
 
 SEED = scene.coastal.SEED
-SIZE = "Horizontal · 832 × 480"
+PRODUCT = ("Locked camera. A single drop falls into the water in front of the perfume bottle. "
+           "Concentric ripples spread across the puddle, distorting the reflected light. "
+           "The glass bottle and cap remain perfectly still and sharply in focus.")
+PRODUCT_NEGATIVE = "moving bottle, rotating bottle, warped glass, camera shake, zoom, text, label, flicker"
 
 
 @dataclass(frozen=True)
@@ -29,9 +32,18 @@ class Config:
     sampler: str = "uni_pc"
     fast: bool = False
     strength: float | None = None
+    width: int = 832
+    height: int = 480
+    prompt: str = scene.ACTION
+    negative: str = scene.NEGATIVE
 
 
 CASES = {
+    "driver-hd": Config("a14b-q4", 4, 1, "euler", True, width=1248, height=720),
+    "product-low": Config("a14b-q4", 4, 1, "euler", True, width=768, height=432,
+                          prompt=PRODUCT, negative=PRODUCT_NEGATIVE),
+    "product-hd": Config("a14b-q4", 4, 1, "euler", True, width=1280, height=720,
+                         prompt=PRODUCT, negative=PRODUCT_NEGATIVE),
     "q6": Config("5b-q6"),
     "q8": Config("5b-q8"),
     "ltx": Config("ltxv-2b", 30, 3, "euler", strength=.15),
@@ -52,13 +64,14 @@ def make(config, image):
     if config.model == "ltxv-2b":
         res = requests.get(f"{workflows.SERVER}/object_info", timeout=60)
         res.raise_for_status()
-        graph = cf_ltxv.build(res.json(), "image", scene.ACTION, 2, 16, 832, 480, config.steps,
-                              config.cfg, SEED, negative=scene.NEGATIVE, strength=config.strength)
+        graph = cf_ltxv.build(res.json(), "image", config.prompt, 2, 16, config.width, config.height, config.steps,
+                              config.cfg, SEED, negative=config.negative, strength=config.strength)
         if graph["73"]["inputs"]["sampler_name"] != config.sampler:
             raise ValueError("O sampler do LTX mudou no template.")
         return graph, partial(cf_ltxv.prepare, image=image)
-    graph = cf_wan.make_graph(config.model, cf_wan.IMAGE_MODE, image, scene.ACTION, scene.NEGATIVE,
-                              SIZE, 2, 16, config.steps, config.cfg, SEED, fast=config.fast, vram_gb=14.6)
+    graph = cf_wan.make_graph(config.model, cf_wan.IMAGE_MODE, image, config.prompt, config.negative,
+                              "Personalizado", 2, 16, config.steps, config.cfg, SEED,
+                              width=config.width, height=config.height, fast=config.fast, vram_gb=14.6)
     graph["3"]["inputs"]["sampler_name"] = config.sampler
     return graph, partial(cf_wan.prepare, image=image, model_key=config.model, mode=cf_wan.IMAGE_MODE, fast=config.fast)
 
@@ -84,10 +97,12 @@ def execute(case, image, root):
     config = CASES[case]
     dest = root / case
     dest.mkdir(parents=True, exist_ok=True)
-    info = dict(**asdict(config), engine="ComfyUI", seed=SEED, prompt=scene.ACTION, negative=scene.NEGATIVE,
+    info = dict(**asdict(config), engine="ComfyUI", seed=SEED,
                 image_sha256=hashlib.sha256(image.read_bytes()).hexdigest())
     if (dest / "run.json").exists():
         old = json.loads((dest / "run.json").read_text())
+        old.setdefault("width", 832)
+        old.setdefault("height", 480)
         if not all(old.get(k) == v for k, v in info.items()):
             raise ValueError("A configuração ou imagem mudou. Use outra pasta.")
         if old.get("status") == "ok" and (dest / "wan.mp4").is_file():

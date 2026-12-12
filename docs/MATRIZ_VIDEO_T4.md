@@ -69,3 +69,39 @@ O avanço mostra o deslocamento horizontal no primeiro segundo. A coluna de ativ
 | q8 | 20 | 5 | 439,5 | 13201 | 28 | 62,5 | 2,03 |
 
 Os ensaios `ltx` e `ltx-20` usam força de referência 0,15. Os dois `ltx-anchor` usam 1,0, novo padrão para fotos no LTX. O controle fica nas opções avançadas de Foto em movimento. Ao reabrir uma criação antiga do LTX sem esse parâmetro, o Studio recupera 0,15.
+
+## Resolução e fotografia de produto
+
+Os pares abaixo usam Wan 2.2 A14B Q4_K_S, LightX2V, quatro passos, CFG 1, seed 4351, 33 quadros a 16 fps, sem áudio. Mantivemos os mesmos arquivos de entrada, enquadramento e textos dentro de cada par. Os clipes menores foram gerados em T4. As sessões T4 terminaram durante as tentativas HD, sem causa comprovada. Os clipes maiores foram concluídos na L4 com decodificação em blocos de 512 px e sobreposição de 64 px. Isso impede isolar o efeito da resolução e comparar tempos como se fossem da mesma GPU.
+
+| Cena | Entrada | Saída | GPU | Tempo (s) | Pico observado (MiB) | Pares ativos | Erro RGB inicial |
+|---|---|---|---|---:|---:|---:|---:|
+| Carro, rodada anterior | 832 × 480 | 832 × 480 | T4 | 461,30 | — | 30/32 | 2,43% |
+| Carro | 832 × 480 | 1248 × 720 | L4 | 272,65 | 13458 | 32/32 | 1,41% |
+| Perfume | 1536 × 864 | 768 × 432 | T4 | 402,04 | 12133 | 21/32 | 0,65% |
+| Perfume | 1536 × 864 | 1280 × 720 | L4 | 290,06 | 13618 | 23/32 | 0,49% |
+
+[Carro em duas resoluções](../outputs/hd/carro.mp4) · [Perfume em duas resoluções](../outputs/hd/perfume.mp4) · [Antes e depois da composição](../outputs/hd/antes-depois.mp4) · [Filme final do produto](../outputs/hd/perfume-final.mp4)
+
+Os vídeos de comparação repetem a tomada três vezes. O menor foi ampliado com Lanczos apenas para exibição. Nenhuma das quatro entregas acionou o detector de quadros pretos ou congelados. No carro, o primeiro quadro HD se aproxima mais da entrada. A forma do para-brisa ainda muda durante a aceleração. No perfume, a água passa em frente ao frasco. Em HD, a linha de água fica ainda mais evidente. A foto inicial mais fiel não garante que o movimento siga o pedido.
+
+Para este anúncio com câmera fixa, combinamos a foto original com a região da água do vídeo HD. A transição começa a 79,6% da altura e termina a 83,5%. Uma gota sintética com reflexos e desfoque de movimento chega à água no quadro de índice 7. O reflexo e o respingo vêm do Wan. O acabamento depende da posição do produto e do instante de impacto desta tomada. É um experimento local, sem detecção automática de objetos no Studio.
+
+Em Foto em movimento, selecionar A14B Q4 libera os atalhos 16:9 e 26:15. Ambos definem tamanho personalizado, 2 s, 16 fps e LightX2V. A geração continua manual. Para T4, prefira 832 × 480 enquanto a estabilidade em HD permanecer incerta. O saldo da L4 passou de 320,00 para 319,42 unidades.
+
+### Reprodução
+
+Use um worker dedicado e uma pasta de saída nova. Para a comparação de resolução, use o script abaixo em vez do relatório anterior, que rastreia a pintura vermelha em 832 × 480.
+
+```sh
+p=outputs/resolucao
+python3 tests/gpu/driver_take.py frames "$p"
+python3 tests/gpu/driver_take.py product "$p"
+python3 tests/gpu/video_matrix.py "$p/frame4352.png" "$p" a14-fast driver-hd
+python3 tests/gpu/video_matrix.py "$p/frame5261.png" "$p" product-low product-hd
+python3 tests/gpu/compare_resolution.py "$p/a14-fast" "$p/driver-hd" "$p/carro.mp4"
+python3 tests/gpu/compare_resolution.py "$p/product-low" "$p/product-hd" "$p/perfume.mp4"
+python3 tests/gpu/product_finish.py "$p/frame5261.png" "$p/product-hd/wan.mp4" "$p/final.mp4" --drop
+```
+
+O teste aplica o orçamento conservador de VRAM da T4 aos grafos. Para essas dimensões, a L4 de 22,5 GiB recebe as mesmas operações. O script usa as versões do worker instalado. Para comparar a mesma entrada entre máquinas, copie os PNGs em vez de regenerá-los.
