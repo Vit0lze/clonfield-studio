@@ -8,7 +8,11 @@ export async function homeView(navigate) {
     onkeydown: e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); go(); } } });
   const go = () => {
     if (!input.value.trim()) return input.focus();
-    store.prefill({ app: "create", values: { prompt: input.value.trim() } });
+    if (uploads.some(u => u.pending)) return toast("Aguarde o envio terminar.", "err");
+    if (uploads.some(u => u.kind === "video")) return suggest(suggestButton);
+    const refs = uploads.filter(u => u.kind === "image");
+    if (refs.length > 16) return toast("Criar aceita até 16 imagens de referência.", "err");
+    store.prefill({ app: "create", values: { prompt: input.value.trim(), refs } });
     navigate("#/apps/create");
   };
   const uploads = [];
@@ -23,7 +27,7 @@ export async function homeView(navigate) {
       const item = { name: file.name, kind: file.type.startsWith("video") ? "video" : "image", pending: true, progress: 0 };
       uploads.push(item); paintThumbs();
       try { Object.assign(item, await api.upload(file, p => { item.progress = p; paintThumbs(); }), { pending: false }); }
-      catch (error) { uploads.splice(uploads.indexOf(item), 1); toast(error.message, "err"); }
+      catch (error) { const index = uploads.indexOf(item); if (index >= 0) uploads.splice(index, 1); toast(error.message, "err"); }
       paintThumbs();
     }
     picker.value = "";
@@ -34,6 +38,7 @@ export async function homeView(navigate) {
   const FILL = { image: ["refs", "image", "source", "before", "media"], video: ["video", "videos", "media"] };
   const fillFor = () => { const values = {}; for (const kind of ["image", "video"]) { const list = uploads.filter(u => !u.pending && u.kind === kind); if (list.length) FILL[kind].forEach(k => { values[k] = list; }); } return values; };
   const suggest = async button => {
+    if (button.disabled) return;
     if (!input.value.trim()) return input.focus();
     if (uploads.some(u => u.pending)) return toast("Aguarde o envio terminar.", "err");
     button.disabled = true; plan.replaceChildren(h("span", { class: "muted" }, "Montando o caminho…"));
@@ -41,7 +46,13 @@ export async function homeView(navigate) {
       const result = await api.post("/plan", { request: input.value.trim(), media: media.kinds() });
       const steps = result.steps.filter(s => s.app);
       plan.replaceChildren(...(steps.length ? steps.flatMap((s, i) => [i ? icon("chevron-right", "sm") : null, h("a", { class: "plan-step", href: `#/apps/${s.app}`,
-        title: `Confiança ${Math.round(s.probability * 100)}%`, onclick: () => store.prefill({ app: s.app, values: { prompt: input.value.trim(), ...fillFor() } }) },
+        title: `Confiança ${Math.round(s.probability * 100)}%`, onclick: event => {
+          if (uploads.some(u => u.pending)) {
+            event.preventDefault();
+            return toast("Aguarde o envio terminar.", "err");
+          }
+          store.prefill({ app: s.app, values: { prompt: input.value.trim(), ...fillFor() } });
+        } },
         appGlyph(s.app, "sm"), s.title)]).filter(Boolean) : [h("span", { class: "muted" }, result.conversation ? "Isso parece uma pergunta, não um pedido. Abra o Chat para conversar." : "Nenhum app disponível para este pedido com o que você anexou.")]));
     } catch (error) {
       plan.replaceChildren(h("span", { class: "muted" }, error.message || "Não consegui planejar agora."));

@@ -64,8 +64,11 @@ def files_for(graph):
     needed = []
     for node in graph.values():
         key = LOADER_INPUTS.get(node["class_type"])
-        if key and node["inputs"].get(key) in FILES:
-            needed.append((node["inputs"][key], *FILES[node["inputs"][key]]))
+        if key:
+            name = node["inputs"].get(key)
+            if name not in FILES:
+                raise ValueError(f"Peso 3D não catalogado: {name}. Não é possível preparar o grafo com segurança.")
+            needed.append((name, *FILES[name]))
     return needed
 
 

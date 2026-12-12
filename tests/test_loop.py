@@ -53,6 +53,15 @@ def test_unreadable_or_tiny_inputs_are_refused_with_the_reason(tmp_path):
         loop.seam(one)
 
 
+def test_unavailable_seam_measurement_reports_the_cause(monkeypatch):
+    def expired(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(loop.subprocess, "run", expired)
+    with pytest.raises(loop.LoopError, match="Tempo esgotado"):
+        loop.seam("take.mp4")
+
+
 def test_loop_job_reports_the_measured_seam_in_the_job_message(tmp_path, monkeypatch):
     """run_wan with a seamless-loop request: after the (replaced) generation, the real clip is measured and the verdict lands in the job message."""
     import cf_apps
@@ -66,6 +75,9 @@ def test_loop_job_reports_the_measured_seam_in_the_job_message(tmp_path, monkeyp
     monkeypatch.setattr(cf_apps.workflows, "run", lambda *a, **k: {"status": "concluído"})
     monkeypatch.setattr(cf_apps.workflows, "free_models", lambda *a, **k: None)
     monkeypatch.setattr(cf_apps, "collect_job", lambda ctx, job: next(made))
+    import cf_worker
+    monkeypatch.setattr(cf_worker, "restart_if_bloated", lambda *a, **k: False)
+    monkeypatch.setattr(cf_worker, "restart", lambda *a, **k: True)
 
     class Job:
         message = ""

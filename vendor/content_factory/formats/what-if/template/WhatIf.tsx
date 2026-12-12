@@ -5,7 +5,7 @@
 // Music is mixed in afterwards by the render stage (ffmpeg ducking under the voice).
 // Everything comes from timeline.json, which the render stage writes into the episode's public dir.
 import { useLayoutEffect, useMemo, useState } from "react";
-import { AbsoluteFill, Audio, Sequence, continueRender, delayRender, interpolate, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Audio, Sequence, cancelRender, continueRender, delayRender, interpolate, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
 import { ThreeCanvas } from "@remotion/three";
 import { useThree } from "@react-three/fiber";
 import * as THREE from "three";
@@ -73,6 +73,9 @@ const useTextures = (urls: string[]) => {
       loader.load(staticFile(url), (t) => {
         entry.tex = t;
         rerender((n) => n + 1);
+      }, undefined, () => {
+        cache.delete(url);
+        cancelRender(new Error(`Não foi possível carregar a textura: ${url}`));
       });
     }
   }
@@ -219,6 +222,7 @@ const Subtitles = ({ words, t }: { words: Word[]; t: number }) => {
 export const WhatIf = ({ timeline: tl }: { timeline: Timeline }) => {
   const frame = useCurrentFrame();
   const { width, height, fps } = useVideoConfig();
+  if (!tl.beats.length) return <AbsoluteFill style={{ background: "black" }} />;
   const t = frame / fps;
   const s = tl.mode === "drawn" ? { i: Math.max(0, tl.beats.findLastIndex((b) => b.start <= t)), mix: 0 } : pick(tl, t);
   const beat = tl.beats[s.i];

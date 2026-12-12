@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 import requests
 from PIL import Image, ImageOps
 
-from cf_assets import API, HOST, CivitaiHTTPError, request
+from cf_assets import API, HOST, CivitaiHTTPError, request, sha256_matches
 
 ROLE_TYPES = {
     "Checkpoint": "checkpoints", "Difusão": "diffusion_models", "LoRA": "loras",
@@ -556,6 +556,9 @@ def install(entry, directory, progress=None):
     dest = asset_path(entry, directory)
     dest.parent.mkdir(parents=True, exist_ok=True)
     checksum = entry["sha256"]
+    existing = dest.is_file() and bool(dest.stat().st_size)
+    if existing and checksum and not sha256_matches(dest, checksum):
+        raise ValueError("O arquivo existente não confere com o SHA-256 da versão.")
     if not dest.is_file() or not dest.stat().st_size:
         with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as output:
             temporary = Path(output.name)
@@ -596,6 +599,8 @@ def install(entry, directory, progress=None):
                 temporary.unlink(missing_ok=True)
     if role != "Workflow":
         check_tensor(dest, role)
+        if existing:
+            verify_variant(dest, entry)
     record = directory / "inventory" / f"{asset_key(entry)}.json"
     record.parent.mkdir(parents=True, exist_ok=True)
     data = {key: value for key, value in entry.items() if key != "download"}

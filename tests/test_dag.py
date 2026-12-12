@@ -107,9 +107,20 @@ def test_chain_runs_for_real_and_records_provenance(world, tmp_path):
     gate = run["nodes"]["gate"]["outputs"]["report"]["value"]
     assert gate["verdicts"] and {"not_blank", "sharp", "exposure"} == {v["line"] for v in gate["verdicts"]}
     for nid, rec in run["nodes"].items():  # provenance: which capability version, which input hashes, which params
-        assert rec["version"] == "1.0" and rec["hash"] and "capability" in rec
+        assert rec["version"] == registry.items[rec["capability"]].version and rec["hash"]
     assert run["nodes"]["big"]["inputs"]["image"] == [run["nodes"]["look"]["outputs"]["image"]["sha256"]]
     assert dag.load_run(env, run["id"])["status"] == "concluído"
+
+
+def test_frame_runs_with_the_advertised_default_ratio(world, tmp_path):
+    import cf_finish
+
+    registry, _, _, _ = world
+    graph = {"nodes": [{"id": "frame", "cap": "frame", "inputs": {"image": {"media": "img-a"}}}]}
+    run = dag.execute(graph, registry, env_for(world, tmp_path), Ctx())
+    default = registry.items["frame"].params["ratio"]["default"]
+    with Image.open(run["nodes"]["frame"]["outputs"]["image"]["path"]) as image:
+        assert image.size == cf_finish.SIZES[default]
 
 
 def test_second_run_is_all_cache_and_a_changed_param_recomputes_only_its_branch(world, tmp_path):

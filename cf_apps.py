@@ -1,5 +1,8 @@
 """App registry for the Studio API: field schemas that adapt to the GPU tier, plus the runners behind them."""
 
+import hashlib
+import json
+import logging
 import os
 import random
 import shutil
@@ -20,6 +23,7 @@ import cf_model_lab as lab
 import cf_bgremove as bgremove
 import cf_cast as cast
 import cf_character as character
+import cf_chroma as chroma
 import cf_compare as compare
 import cf_director as director
 import cf_loop as loopmeter
@@ -40,6 +44,7 @@ import cf_seedvr2 as seedvr2
 import cf_seethrough as seethrough
 import cf_upscale as upscale
 import cf_wan as wan
+import cf_wan_review as wan_review
 import cf_workflows as workflows
 from cf_jobs import JobError
 
@@ -100,9 +105,10 @@ def model_card(key, tier=None, sizes=None):
     files = []
     for role, (repo, filename, *_rest) in preset.files.items():
         target = root / Path(filename).parts[-2] / Path(filename).name
+        expected_size = (sizes or {}).get(f"{repo}/{filename}")
         files.append({"role": role, "name": Path(filename).name, "repo": repo,
-                      "installed": target.is_file() and target.stat().st_size > 0,
-                      "size": (sizes or {}).get(f"{repo}/{filename}")})
+                      "installed": lab.weight_complete(target, expected_size),
+                      "size": expected_size})
     card = {"key": key, "title": info["name"], "subtitle": preset.title, "refs": preset.refs,
             "steps": preset.steps, "cfg": preset.cfg, "files": files, "installed": all(f["installed"] for f in files),
             "download_bytes": sum(f["size"] or 0 for f in files if not f["installed"]) or None,
@@ -289,11 +295,14 @@ def collect_job(ctx, job):
     return [folder / name for name in job["results"] if (folder / name).is_file()]
 
 
-def run_graph_images(ctx, preset, p, files, width, height, count, progress_total=None):
+def run_graph_images(ctx, preset, p, files, width, height, count, progress_total=None, *, records=None):
     steps = int(p.get("steps") or preset.steps)
     cfg = float(p.get("cfg") or preset.cfg)
     negative = (p.get("negative") or "").strip() if cfg > 1 else ""
-    seed = int(p.get("seed", -1))
+    try:
+        seed = wan.integer_control(p.get("seed", -1), "Seed", -1, 2**53 - count)
+    except ValueError as exc:
+        raise JobError(str(exc)) from None
     seed = random.randrange(2**32) if seed < 0 else seed
     loras = [item for item in (p.get("loras") or []) if item.get("name") and item.get("on", True)]
     preset = dataclasses.replace(preset, sampler=p.get("sampler") or preset.sampler, scheduler=p.get("scheduler") or preset.scheduler)
@@ -330,10 +339,19 @@ def run_graph_images(ctx, preset, p, files, width, height, count, progress_total
                                                   shift=float(p.get("shift") or 3.0))
         except ValueError as exc:
             raise JobError(str(exc)) from None
+        if records is not None:
+            record = dict(seed=used, graph_sha256=hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest(),
+                          width=width, height=height)
         prepare = partial(lab.prepare, sources=sources, uploads=uploads, pending=(), asset_directory=ENV["civitai"])
         job = workflows.run(graph, ctx.out_dir, scaled(ctx, index, count), prepare=prepare,
                             title=f"{preset.title} · seed {used}", control=ctx.control, family=preset.key)
-        outputs.extend(collect_job(ctx, job))
+        made = collect_job(ctx, job)
+        if records is not None:
+            made = [path for path in made if cf_jobs.KINDS.get(path.suffix.lower()) == "image"]
+            if len(made) != 1:
+                raise JobError(f"Variação {index + 1}: o worker precisa entregar exatamente uma imagem.")
+            records.append(record)
+        outputs.extend(made)
     if p.get("free_vram"):
         import requests
         with requests.Session() as session:
@@ -383,30 +401,59 @@ def run_image(ctx, p, tier):
     files = p.get("refs") or []
     plan = resolution_plan(p.get("aspect", "auto"), p.get("quality", "standard"), tier, files, float(p.get("gen_factor") or 1.0))
     width, height = plan["native"]
-    outputs = run_graph_images(ctx, preset, p, files, width, height, max(1, min(4, int(p.get("variations", 1)))))
+    count = max(1, min(4, int(p.get("variations", 1))))
+    direct = getattr(getattr(ctx, "job", None), "app", None) == "create"
+    if direct:
+        records = []
+        outputs = run_graph_images(ctx, preset, p, files, width, height, count, records=records)
+    else:
+        records = None
+        outputs = run_graph_images(ctx, preset, p, files, width, height, count)
     if p.get("refine"):
-        outputs = refine_outputs(ctx, preset, p, files, width, height, outputs)
+        outputs = refine_outputs(ctx, preset, p, files, width, height, outputs, records=records)
     outputs = reach_final_size(ctx, outputs, plan, p.get("upscale_method"))
-    return post_upscale(ctx, outputs, p.get("upscale", "Nenhum"))
+    outputs = post_upscale(ctx, outputs, p.get("upscale", "Nenhum"))
+    if records is not None:
+        for record, path in zip(records, outputs, strict=True):
+            record["path"] = path.resolve().relative_to(ctx.out_dir.resolve()).as_posix()
+        ctx.job.require_all_files = True
+        ctx.job.update(params={**ctx.job.params, "_image_takes": records})
+    return outputs
 
 
-def refine_outputs(ctx, preset, p, files, width, height, outputs):
+def refine_outputs(ctx, preset, p, files, width, height, outputs, *, records=None):
     """Technical gate + capped loop (cf_refine). Measurable properties only: no aesthetic/identity judgement."""
     base_seed = int(p.get("seed", -1))
-    base_seed = random.randrange(2**32 - 16) if base_seed < 0 else base_seed
+    if records is None and base_seed < 0:
+        base_seed = random.randrange(2**32 - 16)
     names = ["not_blank", "sharp", "exposure"]
     context = {}
     finals, notes = [], []
     for index, first in enumerate(outputs):
         pending = [first]  # the baseline was already generated; only later rounds spend GPU
+        retries = {}
 
-        def generate(params, pending=pending):
+        def generate(params):
             if pending:
                 return pending.pop()
-            return run_graph_images(ctx, preset, {**p, "seed": params["seed"]}, files, width, height, 1)[0]
-        report = refine.refine(generate, {"seed": base_seed + index * 100}, context, names,
-                               ctx.out_dir / f"refino_{index + 1}", max_rounds=2)
-        finals.append(report["best"]["path"])
+            retry = {**p, "seed": params["seed"] % 2**53}
+            if records is None:
+                return run_graph_images(ctx, preset, retry, files, width, height, 1)[0]
+            made = []
+            result = run_graph_images(ctx, preset, retry, files, width, height, 1, records=made)[0]
+            retries[result] = made[0]
+            return result
+
+        origin = records[index]["seed"] if records is not None else base_seed + index * 100
+        folder = f"refino_{ctx.job.id}_{index + 1}" if records is not None else f"refino_{index + 1}"
+        report = refine.refine(generate, {"seed": origin}, context, names,
+                               ctx.out_dir / folder, max_rounds=2, seed_stride=2**32 if records is not None else 1)
+        best = report["best"]
+        finals.append(best["path"])
+        if records is not None:
+            selected = retries.get(best["path"], records[index])
+            records[index]["refinement"] = dict(method=best["how"], seed=selected["seed"],
+                                                 graph_sha256=selected["graph_sha256"])
         notes.append(f"Imagem {index + 1}: " + refine.summarize(report))
     ctx.job.update(message=" | ".join(notes)[:900])
     return finals
@@ -601,18 +648,36 @@ def run_coverage(ctx, p, tier):
     return run_view_sheet(ctx, p, character.COVERAGE, character.KEEP_SCENE, character.SCENE_SIZES, "cobertura", 3)
 
 
-def run_storyboard(ctx, p, tier):
-    """The local chat model plans the shots; each shot is a normal «Criar imagem» job (cast mentions, direction and the chosen model apply)."""
+def plan_storyboard(p):
+    """Plan outside the GPU lane; callers serialize this with other GPU owners."""
     import cf_llm
-    story = (p.get("story") or "").strip()
-    count = int(p.get("shots") or 4)
     if not cf_llm.available():
-        raise JobError("O storyboard usa o modelo local do chat para planejar os planos (llama-server ou colibri). Inicie-o na célula do Colab.")
+        raise JobError("O storyboard precisa do modelo local do chat para planejar. Inicie-o na célula do Colab.")
     names = [item["name"] for item in cast.load(ENV["base"])]
-    ctx.progress(0.02, desc="Planejando os planos com o modelo local")
     try:
-        shots = storyboard.plan(story, count, names)
-    except (ValueError, cf_llm.LLMError) as exc:
+        shots = storyboard.plan(p.get("story") or "", int(p.get("shots") or 4), names)
+        return storyboard.validate_plan({"shots": shots}, names)
+    except (ValueError, TypeError, cf_llm.LLMError) as exc:
+        raise JobError(str(exc)) from None
+
+
+def run_storyboard(ctx, p, tier):
+    """Render a previously planned and reviewed storyboard without invoking the text model."""
+    names = [item["name"] for item in cast.load(ENV["base"])]
+    try:
+        shots = storyboard.validate_plan(p.get("shot_plan"), names)["shots"]
+        model = p.get("model") or "qwen21"
+        preset = lab.PRESETS.get(model)
+        if preset is None:
+            raise ValueError("Escolha um modelo de imagem válido.")
+        refs = p.get("refs") or []
+        if not isinstance(refs, list) or len(refs) > preset.refs:
+            raise ValueError(f"O modelo escolhido aceita até {preset.refs} referências compartilhadas.")
+        for index, shot in enumerate(shots, 1):
+            found = cast.expand(ENV["base"], shot["prompt"], preset.refs - len(refs))
+            if found["dropped"]:
+                raise ValueError(f"Plano {index}: faltam espaços para as referências do Elenco: {', '.join(found['dropped'])}.")
+    except ValueError as exc:
         raise JobError(str(exc)) from None
     seed = int(p.get("seed", -1))
     seed = random.randrange(2**31) if seed < 0 else seed
@@ -623,7 +688,7 @@ def run_storyboard(ctx, p, tier):
         job = {k: v for k, v in p.items() if k.startswith("dir_")}
         if shot["framing"] and job.get("dir_framing", "auto") == "auto":  # an explicit framing in the form wins over the planner's
             job["dir_framing"] = shot["framing"]
-        job.update(model=p.get("model") or "qwen21", prompt=shot["prompt"], aspect=p.get("aspect") or "16:9", quality="standard", variations=1, seed=seed + index, refs=[])
+        job.update(model=model, prompt=shot["prompt"], aspect=p.get("aspect") or "16:9", quality="standard", variations=1, seed=seed + index, refs=list(refs))
         out = run_image(ctx, job, tier)
         if not out:
             raise JobError(f"O plano {index + 1} não gerou imagem.")
@@ -659,10 +724,7 @@ def run_region(ctx, p, tier):
         original, stencil, bounds, reference = region.prepare(p["source"][0], str(mask_path), int(p.get("size", 768)), int(p.get("padding", 96)))
     except (OSError, ValueError) as exc:
         raise JobError(str(exc)) from None
-    low = min(reference.size)
-    if low < 256:
-        factor = 256 / low
-        reference = reference.resize(tuple(round(e * factor / 32) * 32 for e in reference.size), Image.Resampling.LANCZOS)
+    content = reference.info["region_content"]
     folder = ctx.out_dir / "regiao"
     folder.mkdir(exist_ok=True)
     ref_path = folder / f"ref-{ctx.job.id}.png"
@@ -671,7 +733,7 @@ def run_region(ctx, p, tier):
     outputs = run_graph_images(ctx, lab.PRESETS["qwen21"], {**p, "steps": int(p.get("steps") or 0)}, [str(ref_path)],
                                width, height, 1)
     edit = Image.open(outputs[0]).convert("RGB")
-    result = region.composite(original, stencil, bounds, edit, int(p.get("feather", 8)))
+    result = region.composite(original, stencil, bounds, edit, int(p.get("feather", 8)), content=content, reference_size=reference.size)
     destination = finish.output_path(ctx.out_dir, "regiao", ".png")
     result.save(destination)
     return [destination]
@@ -683,34 +745,59 @@ def run_ltxv(ctx, p, tier):
     mode = "image" if p["mode"] == wan.IMAGE_MODE else "text"
     width, height = wan.SIZES.get(p.get("size"), (768, 512)) if p.get("size") != "Personalizado" else (int(p.get("width") or 768), int(p.get("height") or 512))
     width, height = round(width / 32) * 32, round(height / 32) * 32  # LTX wants multiples of 32; the Wan presets are multiples of 16
-    count = max(1, min(4, int(p.get("variations", 1))))
-    seed = int(p.get("seed", -1))
-    outputs = []
+    outputs, takes = [], []
+    direct = getattr(getattr(ctx, "job", None), "app", None) in wan.APP_IDS
     try:
+        fps, steps, seed, count = wan.generation_controls({"steps": 30, **p}, 24, steps=(8, 60))
         with requests.Session() as session:
             session.trust_env = False
             info = session.get(f"{workflows.SERVER}/object_info", timeout=60).json()
-        graphs = [ltxv.build(info, mode, p["prompt"], float(p.get("seconds", 4)), int(p.get("fps") or 24), width, height, int(p.get("steps") or 30), float(p.get("cfg") or 3.0),
+        graphs = [ltxv.build(info, mode, p["prompt"], float(p.get("seconds", 4)), fps, width, height, steps, float(p.get("cfg") or 3.0),
                              -1 if seed < 0 else seed + i, negative=p.get("negative") or ltxv.NEGATIVE) for i in range(count)]
     except (ValueError, requests.RequestException) as exc:
         raise JobError(str(exc)) from None
     for index, graph in enumerate(graphs):
         ctx.check()
+        spec = ltxv.I2V if mode == "image" else ltxv.T2V
+        sampler = graph[spec["sampler"]]["inputs"]
+        latent = graph[spec["latent"]]["inputs"]
+        encoding = graph[spec["video"]]["inputs"]
+        rate, frames = encoding["fps"], latent["length"]
+        planned = dict(width=latent["width"], height=latent["height"], fps=rate, frames=frames, seconds=frames / rate)
+        graph_hash = hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest()
+        take = dict(model="ltxv-2b", seed=sampler["noise_seed"], cfg=sampler["cfg"], steps=steps,
+                    requested_seconds=float(p.get("seconds", 4)), planned=planned,
+                    prompt=graph[spec["positive"]]["inputs"]["text"], graph_sha256=graph_hash)
         job = workflows.run(graph, ctx.out_dir, scaled(ctx, index, count), prepare=partial(ltxv.prepare, image=image), title=f"{p['mode']} · LTX-Video 2B", control=ctx.control, family="ltxv", stall=2400)
-        outputs.extend(collect_job(ctx, job))
+        files = collect_job(ctx, job)
+        videos = [Path(path) for path in files if cf_jobs.KINDS.get(Path(path).suffix.lower()) == "video"]
+        if len(videos) != 1:
+            raise JobError(f"Variação {index + 1}: o worker precisa entregar exatamente um vídeo.")
+        output = videos[0]
+        outputs.append(output)
+        if direct:
+            take["path"] = output.resolve().relative_to(Path(ctx.out_dir).resolve()).as_posix()
+            ctx.check()
+            take.update(finish.compare_video_delivery(output, planned))
+            takes.append(take)
+    if takes:
+        ctx.job.require_all_files = True
+        ctx.job.update(params={**ctx.job.params, "_video_takes": takes})
     return outputs
 
 
-def run_a14b_staged(ctx, graph, prepare, title, family="wan"):
+def run_a14b_staged(ctx, graph, prepare, title, family="wan", *, progress=None):
     """The A14B's two experts as two ComfyUI prompts: the high-noise expert saves its latent, ComfyUI frees its memory, the low-noise expert finishes."""
     import requests
     import cf_worker
     one, two = wan.split_a14b(graph)
     url = workflows.SERVER
 
+    progress = progress or ctx.progress
+
     def part(low, high):
-        return lambda fraction, desc=None, **kw: ctx.progress(low + (high - low) * fraction, desc=desc)
-    say = lambda text: ctx.progress(0.0, desc=text)  # noqa: E731
+        return lambda fraction, desc=None, **kw: progress(low + (high - low) * (fraction or 0), desc=desc)
+    say = lambda text: progress(0.0, desc=text)  # noqa: E731
     # Both stages and the restart between them hold the worker as one unit: no other caller may slip a prompt in between.
     with cf_worker.hold(progress=say):
         try:
@@ -724,11 +811,11 @@ def run_a14b_staged(ctx, graph, prepare, title, family="wan"):
         ctx.check()
         # the first expert should leave RAM before the second one loads. /free gives back only part of it (8.1 -> 3.8 GB measured); a new
         # process starts at ~1.3 GB. When the restart is impossible but the worker still answers, go on with /free and SAY so.
-        if not cf_worker.restart(url, progress=lambda text: ctx.progress(0.5, desc=text)):
+        if not cf_worker.restart(url, progress=lambda text: progress(0.5, desc=text)):
             if not cf_worker.up(url):
                 raise JobError("O ComfyUI não voltou depois do reinício entre os dois especialistas do A14B; o latente do primeiro está salvo, "
                                "mas o segundo não pode rodar. Rode a célula do ComfyUI e envie de novo.")
-            ctx.progress(0.5, desc="Não foi possível reiniciar o ComfyUI; seguindo só com /free (risco de faltar RAM no segundo especialista)")
+            progress(0.5, desc="Não foi possível reiniciar o ComfyUI; seguindo só com /free (risco de faltar RAM no segundo especialista)")
             with requests.Session() as session:
                 session.trust_env = False
                 workflows.free_models(session)
@@ -736,6 +823,36 @@ def run_a14b_staged(ctx, graph, prepare, title, family="wan"):
         two["71"]["inputs"]["latent"] = latent.name
         job = workflows.run(two, ctx.out_dir, part(0.5, 1.0), prepare=prepare, title=title + " · especialista 2/2", control=ctx.control, family=family, stall=2400, files=[latent])
         return [path for path in collect_job(ctx, job) if path.suffix != ".latent"]
+
+
+def describe_wan_take(ctx, graph, graph_hash, output, requested_seconds, model, references, preview):
+    sampler, latent, encoding = (graph[node]["inputs"] for node in ("3", "55", "57"))
+    fps, frames = encoding["fps"], latent["length"]
+    planned = dict(width=latent["width"], height=latent["height"], fps=fps, frames=frames, seconds=frames / fps)
+    take = dict(path=output.resolve().relative_to(Path(ctx.out_dir).resolve()).as_posix(), model=model,
+                seed=sampler.get("seed", sampler.get("noise_seed")), cfg=sampler["cfg"], steps=sampler["steps"],
+                requested_seconds=requested_seconds, planned=planned, prompt=graph["6"]["inputs"]["text"],
+                graph_sha256=graph_hash)
+    ctx.check()
+    take.update(finish.compare_video_delivery(output, planned))
+    actual = take.get("actual")
+    if references:
+        if actual is None:
+            take["anchor_review"] = {"detail": "Os quadros do vídeo entregue não puderam ser confirmados."}
+        else:
+            try:
+                review = wan_review.compare_anchors(output, actual, planned, references, preview)
+            except ValueError as exc:
+                take["anchor_review"] = {"detail": str(exc)}
+            except OSError:
+                logging.getLogger(__name__).warning("Não consegui gravar a comparação Wan.", exc_info=True)
+                take["anchor_review"] = {"detail": "Não consegui gravar a comparação dos quadros."}
+            else:
+                if any("frame" in frame for frame in review["frames"]):
+                    review["preview_path"] = preview.relative_to(ctx.out_dir).as_posix()
+                take["anchor_review"] = review
+    ctx.check()
+    return take
 
 
 def run_wan(ctx, p, tier):
@@ -756,37 +873,70 @@ def run_wan(ctx, p, tier):
     problem = wan.memory_problem(model_key)
     if problem:
         raise JobError(problem)
-    fps = int(p.get("fps") or 0) or spec["fps"]  # 0 = the model's own rate
-    seed = int(p.get("seed", -1))
-    count = max(1, min(4, int(p.get("variations", 1))))
+    try:
+        fps, steps, seed, count = wan.generation_controls(p, spec["fps"])
+        seconds = float(p.get("seconds", 3))
+    except (TypeError, ValueError) as exc:
+        raise JobError(str(exc)) from None
     fast = bool(p.get("fast"))
-    outputs = []
+    direct = getattr(ctx.job, "app", None) in wan.APP_IDS
+    outputs, takes, previews = [], [], []
     for index in range(count):
         ctx.check()
         try:
-            graph = wan.make_graph(model_key, mode, image, p["prompt"], p.get("negative", ""), p.get("size", next(iter(wan.SIZES))), float(p.get("seconds", 3)), fps,
-                                   int(p.get("steps", 20)), float(p.get("cfg") or (5 if spec["kind"] == "5b" else 3.5)), -1 if seed < 0 else seed + index,
+            graph = wan.make_graph(model_key, mode, image, p["prompt"], p.get("negative", ""), p.get("size", next(iter(wan.SIZES))), seconds, fps,
+                                   steps, float(p.get("cfg") or (5 if spec["kind"] == "5b" else 3.5)), -1 if seed < 0 else seed + index,
                                    p.get("width"), p.get("height"), tier.vram_gb, fast=fast, end_image=end_image)
         except ValueError as exc:
             raise JobError(str(exc)) from None
+        if direct:
+            # Preparing a worker request replaces LoadImage placeholders with random upload names.
+            graph_hash = hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest()
         prepare = partial(wan.prepare, image=image, model_key=model_key, mode=mode, fast=fast, end_image=end_image)
         title = f"{mode} · {spec['label']}"
+        progress = scaled(ctx, index, count)
         if spec["kind"] == "a14b":
-            outputs.extend(run_a14b_staged(ctx, graph, prepare, title, family=f"wan:{model_key}"))
-            continue
-        # the family is the model, not just "wan": ComfyUI keeps the last model in RAM (one 5B job left the worker at 6.5 GB of 12.7), so switching 5B -> A14B must free it first
-        job = workflows.run(graph, ctx.out_dir, ctx.progress, prepare=prepare, title=title, control=ctx.control, family=f"wan:{model_key}", stall=2400)
-        outputs.extend(collect_job(ctx, job))
+            files = run_a14b_staged(ctx, graph, prepare, title, family=f"wan:{model_key}", progress=progress)
+        else:
+            job = workflows.run(graph, ctx.out_dir, progress, prepare=prepare, title=title, control=ctx.control, family=f"wan:{model_key}", stall=2400)
+            files = collect_job(ctx, job)
+        videos = [Path(path) for path in files if cf_jobs.KINDS.get(Path(path).suffix.lower()) == "video"]
+        if len(videos) != 1:
+            raise JobError(f"Variação {index + 1}: o worker precisa entregar exatamente um vídeo.")
+        output = videos[0]
+        outputs.append(output)
+        if direct:
+            references = [(role, path) for role, path in (("start", image), ("end", end_image))
+                          if path and f"{role}_image" in graph["55"]["inputs"]]
+            preview = output.with_name(f"wan-quadros-{uuid.uuid4().hex[:12]}.png")
+            take = describe_wan_take(ctx, graph, graph_hash, output, seconds, model_key, references, preview)
+            if take.get("anchor_review", {}).get("preview_path"):
+                previews.append(preview)
+            takes.append(take)
     if mode == wan.FLF_MODE and p.get("loop") and outputs:
         reports = []
-        for path in outputs:
+        for index, path in enumerate(outputs):
+            ctx.check()
             try:
-                reports.append(loopmeter.seam(path))
+                report = loopmeter.seam(path)
             except loopmeter.LoopError as exc:
-                reports.append(dict(verdict="não medida", label=str(exc), ratio=None))
-        worst = max(reports, key=lambda r: r["ratio"] or 0)
-        ctx.job.update(message=f"Emenda do loop: {worst['verdict']} · {worst['label']}" + (f" (pior de {len(reports)})" if len(reports) > 1 else ""))
-    return outputs
+                report = dict(verdict="não medida", label=str(exc), ratio=None)
+            reports.append(report)
+            if takes:
+                takes[index]["loop_review"] = report
+        measured = [report for report in reports if report["ratio"] is not None]
+        worst = max(measured, key=lambda r: r["ratio"]) if measured else reports[0]
+        status = f"Emenda do loop: {worst['verdict']} · {worst['label']}"
+        if len(measured) > 1:
+            status += f" (pior de {len(measured)})"
+        missing = len(reports) - len(measured)
+        if missing and len(reports) > 1:
+            status += f" · {missing} de {len(reports)} sem medição"
+        ctx.job.update(message=status)
+    if takes:
+        ctx.job.require_all_files = True
+        ctx.job.update(params={**ctx.job.params, "_video_takes": takes})
+    return outputs + previews
 
 
 def edit_params(p, prompt, lora, strength, steps=None, cfg=None, sampler=None, scheduler=None):
@@ -877,12 +1027,23 @@ def run_image3d(ctx, p, tier):
     return collect_job(ctx, job)
 
 
+def prepare_audio_prompt(p):
+    """Use the local text model before the GPU generation job owns the worker."""
+    import cf_llm
+
+    prompt = (p.get("prompt") or "").strip()
+    if not prompt:
+        return prompt, False
+    return audio.reprompt(prompt, p.get("category") or "SFX", cf_llm.generate)
+
+
 def run_audio(ctx, p, tier):
     model_key = p.get("model") or audio.DEFAULT_MODEL
     prompt = (p.get("prompt") or "").strip()
     if p.get("reprompt"):
-        import cf_llm
-        prompt, used = audio.reprompt(prompt, p.get("category") or "SFX", cf_llm.generate) if prompt else (prompt, False)
+        if "_audio_expansion" not in p:
+            raise JobError("Expanda o prompt antes da geração de áudio. No app Áudio essa etapa é automática.")
+        prompt, used = p["_audio_expansion"]
         ctx.job.update(message="Prompt expandido pelo modelo local." if used else "O modelo local não respondeu: usei o seu texto como está.")
     seed = int(p.get("seed", -1))
     outputs = []
@@ -996,7 +1157,7 @@ def run_seedvr2(ctx, p, tier):
     kind = "Vídeo" if Path(path).suffix.lower() in (".mp4", ".mov", ".webm", ".mkv") else "Imagem"
     try:
         job = seedvr2.run(path, kind, p.get("model", seedvr2.DEFAULT), float(p.get("scale", 2)), int(p.get("seed", 42)),
-                          seedvr2.DEFAULT_TILE, ctx.out_dir, ctx.progress)
+                          seedvr2.DEFAULT_TILE, ctx.out_dir, ctx.progress, control=ctx.control)
     except (OSError, ValueError, RuntimeError) as exc:
         raise JobError(str(exc)) from None
     if not job.get("result"):
@@ -1050,6 +1211,34 @@ def run_sequence(ctx, p, tier):
     return [path]
 
 
+def run_chroma(ctx, p, tier):
+    ctx.progress(0.05, desc="Compondo o cenário com FFmpeg")
+    preview = p.get("matte_preview", False)
+    matte_video = p.get("matte_video", False)
+    preserve_audio = p.get("preserve_audio", True)
+    if not all(isinstance(flag, bool) for flag in (preview, matte_video, preserve_audio)):
+        raise JobError("As opções de máscara e áudio precisam ser verdadeiras ou falsas.")
+    timing = {}
+    try:
+        rendered = chroma.render(p["video"][0], p["background"][0], ctx.out_dir,
+                                 similarity=p.get("similarity", 0.20), blend=p.get("blend", 0.10),
+                                 despill=p.get("despill", True), control=ctx.control, key_color=p.get("key_color", "#00ff00"),
+                                 matte_preview=preview, matte_video=matte_video, preserve_audio=preserve_audio,
+                                 exclusion_boxes=p.get("exclusion_boxes"), timing=timing,
+                                 external_matte=(p.get("external_matte") or [None])[0], background_in=p.get("background_in", 0),
+                                 background_loop=p.get("background_loop", False),
+                                 background_motion={**{key: p.get(f"background_{key}", default)
+                                                       for key, default in chroma.BACKGROUND_MOTION.items()},
+                                                    "keyframes": p.get("background_keyframes", [])})
+    except ValueError as exc:
+        raise JobError(str(exc)) from None
+    except cf_cinema.Cancelled:
+        raise JobError("Cancelado por você.", "cancelado") from None
+    if ctx.job.app == "chroma":
+        ctx.job.params["_chroma_timing"] = timing
+    return list(rendered) if preview or matte_video else [rendered]
+
+
 def run_compare(ctx, p, tier):
     _, path, _ = finish.compare_images(p["before"][0], p["after"][0], ctx.out_dir)
     return [path]
@@ -1057,8 +1246,8 @@ def run_compare(ctx, p, tier):
 
 def run_openjutsu(ctx, p, tier):
     try:
-        graph = openjutsu.build_graph(float(p.get("start", 0)), float(p.get("seconds", 5)), int(p.get("quality", 480)),
-                                      p.get("direction", ""), int(p.get("seed", -1)), bool(p.get("anchor")))
+        graph = openjutsu.build_graph(p.get("start", 0), p.get("seconds", 5), p.get("quality", 480),
+                                      p.get("direction", ""), p.get("seed", -1), bool(p.get("anchor")))
     except ValueError as exc:
         raise JobError(str(exc)) from None
     prepare = partial(openjutsu.prepare, video=p["video"][0], character=p["character"][0],
@@ -1079,16 +1268,19 @@ def run_seethrough(ctx, p, tier):
     except ValueError as exc:
         raise JobError(str(exc)) from None
     prepare = partial(seethrough.prepare, image=p["image"][0])
-    job = workflows.run(graph, ctx.out_dir, ctx.progress, prepare=prepare, title=f"Camadas · {profile}", control=ctx.control,
-                        family="seethrough", stall=1800)
-    outputs = collect_job(ctx, job)
-    ctx.progress(0.95, desc="Montando PSD e pacote de camadas")
-    try:
-        with requests.Session() as session:
-            session.trust_env = False
-            info, layers = seethrough.fetch_layers(session, ctx.out_dir)
-    except (requests.RequestException, OSError, ValueError, KeyError) as exc:
-        raise JobError(f"Camadas geradas, mas o pacote não pôde ser lido do worker: {exc}") from None
+    import cf_worker
+    # The pack advertises its latest layers through a worker-wide log.
+    with cf_worker.hold(progress=lambda text: ctx.progress(0.01, desc=text)):
+        job = workflows.run(graph, ctx.out_dir, ctx.progress, prepare=prepare, title=f"Camadas · {profile}", control=ctx.control,
+                            family="seethrough", stall=1800)
+        outputs = collect_job(ctx, job)
+        ctx.progress(0.95, desc="Montando PSD e pacote de camadas")
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                info, layers = seethrough.fetch_layers(session, ctx.out_dir)
+        except (requests.RequestException, OSError, ValueError, KeyError) as exc:
+            raise JobError(f"Camadas geradas, mas o pacote não pôde ser lido do worker: {exc}") from None
     ctx.job.update(message=f"{len(layers)} camadas reais geradas (o número varia por imagem).")
     return seethrough.write_package(info, layers, ctx.out_dir / job["id"]) + [o for o in outputs if o.suffix != ".psd"]
 
@@ -1118,23 +1310,30 @@ def run_factory(ctx, p, tier):
         script = _json.loads(raw) if raw else factory_pipeline.example_script()
     except ValueError as exc:
         raise JobError(f"O roteiro não é um JSON válido: {exc}") from None
-    if script.get("render_mode") == "states":
-        factory_pipeline.set_image_generator(scene_generator(ctx, p, tier))  # scenes from the local ComfyUI worker, never a paid API
-    else:
-        factory_pipeline.set_image_generator(None)
+    if not isinstance(script, dict):
+        raise JobError("O roteiro precisa ser um objeto JSON com as cenas.")
     script["voice"] = bool(p.get("voice"))
     if not script["voice"]:
         for beat in script.get("beats", []):
             beat.pop("vo", None)
     try:
-        slug = factory_pipeline.create(script, p.get("title") or None)
-        result = factory_pipeline.run(slug, ctx.progress)
+        states = script.get("render_mode") == "states"
+        identity = None
+        if states:
+            identity = {"model": p.get("scene_model") or "flux2", "seed": int(p.get("seed", -1))}
+            factory_pipeline.set_image_generator(scene_generator(ctx, p, tier))
+        slug = factory_pipeline.create(script, p.get("title") or None, job_id=ctx.job.id)
+        result = factory_pipeline.run(slug, ctx.progress, cache_identity=identity, check=ctx.check)
+    except JobError:
+        raise
     except ValueError as exc:
         raise JobError(str(exc)) from None
     except SystemExit as exc:  # the engine reports missing tools/voices this way
         raise JobError(str(exc) or "O motor do Content Factory recusou o pedido.") from None
     except Exception as exc:
         raise JobError(f"Falha na fábrica de vídeo: {str(exc)[:600]}") from None
+    finally:
+        factory_pipeline.set_image_generator(None)
     if not result["video"]:
         raise JobError("A fábrica terminou sem gerar o vídeo.")
     destination = finish.output_path(ctx.out_dir, "fabrica", ".mp4")
@@ -1155,19 +1354,27 @@ def run_workflow(ctx, p, tier):
 
 
 def install_model(ctx, key):
+    import cf_sizes
+
     preset = lab.PRESETS[key]
+    sizes = cf_sizes.load(ENV["base"])
     token = os.environ.get("HF_TOKEN") or None
     pending = [(role, spec) for role, spec in preset.files.items()]
     for index, (role, (repo, filename, *rest)) in enumerate(pending):
         target = lab.models_root() / Path(filename).parts[-2] / Path(filename).name
-        if target.is_file() and target.stat().st_size:
-            continue
+        expected_size = sizes.get(f"{repo}/{filename}")
+        if target.exists() or target.is_symlink():
+            if lab.weight_complete(target, expected_size):
+                continue
+            raise JobError(f"{target.name} está incompleto ou inválido; arquivo preservado. Verifique-o antes de tentar novamente.")
         ctx.check()
         try:
             download.fetch_hf(repo, filename, target, revision=(rest or [lab.REVISIONS.get(repo, "main")])[0], token=token,
                               progress=lambda f, desc=None, **_: ctx.progress((index + 0.5) / len(pending), desc=desc))
         except download.DownloadError as exc:
             raise JobError(str(exc)) from None
+        if not lab.weight_complete(target, expected_size):
+            raise JobError(f"{target.name} está incompleto ou inválido; arquivo preservado.")
         ctx.progress((index + 1) / len(pending), desc=f"{target.name} instalado")
     return cf_jobs.Effect("Modelo instalado e conferido.")
 
@@ -1262,6 +1469,23 @@ class App:
         self.runner, self.fields, self.lane, self.min_vram, self.note, self.hidden = runner, fields, lane, min_vram, note, hidden
         self.offload = offload  # True: ComfyUI streams the weights between VRAM and RAM/disk, so a smaller card runs it slowly instead of failing
 
+    def lane_for(self, params, bound=()):
+        if self.lane == "gpu":
+            return "gpu"
+        if self.id == "upscale":
+            mode = params.get("mode", "Lanczos (rápido, sem IA)")
+            return "gpu" if "mode" in bound or not str(mode).startswith("Lanczos") else "cpu"
+        if self.id == "factory":
+            if "script" in bound:
+                return "gpu"
+            try:
+                script = json.loads(params.get("script") or "{}")
+            except (TypeError, ValueError):
+                return "cpu"
+            if isinstance(script, dict) and script.get("render_mode") == "states":
+                return "gpu"
+        return "cpu"
+
     def short(self, tier):
         return bool(self.min_vram and tier.vram_gb < self.min_vram)
 
@@ -1309,9 +1533,9 @@ def build_registry():
         return lambda t: [
             dict(id="mode", type="hidden", default=mode),
             *([dict(id="image", type="files", label="Quadro inicial" if last_frame else "Foto inicial", accept="image", max=1, min=1)] if with_image else []),
-            *([dict(id="end_image", type="files", label="Quadro final", accept="image", max=1, min=0, help="Deixe vazio e ligue o loop para voltar ao primeiro quadro."),
-               dict(id="loop", type="switch", label="Loop sem emenda: o último quadro é o primeiro", default=False,
-                    help="Usa a mesma imagem como início e fim; o vídeo termina onde começou. Sem medição de emenda: confira a junção no resultado.")] if last_frame else []),
+            *([dict(id="end_image", type="files", label="Quadro final", accept="image", max=1, min=0, help="Para gerar um loop com a referência inicial, ative a opção abaixo."),
+               dict(id="loop", type="switch", label="Usar a mesma referência no início e no fim", default=False,
+                    help="Ao concluir, confira a medida da emenda e compare os quadros com a referência.")] if last_frame else []),
             dict(id="prompt", type="textarea", label="Cena e movimento", default="", required=True, rows=3 if with_image else 4),
             dict(id="model", type="chips", label="Modelo", default=wan.FLF_DEFAULT if last_frame else wan.DEFAULT_MODEL,
                  options=[o for o in wan_model_options(mode) if o["value"].startswith("a14b")] if last_frame else wan_model_options(mode),
@@ -1354,7 +1578,9 @@ def build_registry():
             offload=True, min_vram=16,
             note="Cada vista é uma edição do mesmo personagem com o Qwen 2.1; a fidelidade entre vistas não foi medida em GPU, revise o resultado."),
         App("storyboard", "Storyboard", "Imagem", "Conte uma história: o modelo local planeja 2 a 6 planos, cada um vira imagem, e sai uma folha e um animatic.", "image", run_storyboard,
-            lambda t: [dict(id="story", type="textarea", label="A história", default="", required=True, rows=5, help="Use @nome para chamar personagens do Elenco."),
+            lambda t: [dict(id="story", type="textarea", label="A história", default="", rows=5, help="Use @nome para chamar personagens do Elenco."),
+                       dict(id="shot_plan", type="hidden", default=None),
+                       dict(id="refs", type="files", label="Referências compartilhadas", accept="image", max=16, min=0),
                        dict(id="shots", type="seg", label="Planos", default=4, options=[opt(n, str(n), "") for n in range(storyboard.MIN_SHOTS, storyboard.MAX_SHOTS + 1)]),
                        dict(id="model", type="chips", label="Modelo de imagem", default="qwen21" if t.vram_gb >= 16 else "flux2", options=[opt(k, MODEL_INFO[k]["name"], MODEL_INFO[k]["tagline"]) for k in IMAGE_MODELS]),
                        dict(id="aspect", type="chips", label="Enquadramento", default="16:9", options=[opt(a, a, "") for a in ("16:9", "9:16", "1:1")]),
@@ -1389,7 +1615,7 @@ def build_registry():
                        dict(id="padding", type="slider", label="Contexto ao redor", default=96, min=0, max=256, step=8, advanced=True),
                        dict(id="feather", type="slider", label="Suavizar borda", default=8, min=0, max=64, step=1, advanced=True)],
             min_vram=0),
-        App("flf2v", "Entre dois quadros", "Vídeo", "Do quadro inicial ao final (uma transição) ou um loop sem emenda que volta ao primeiro quadro.", "video", run_wan, wan_fields(wan.FLF_MODE, True, last_frame=True),
+        App("flf2v", "Entre dois quadros", "Vídeo", "Gere uma transição entre duas referências ou use a mesma imagem nas duas pontas para criar um loop.", "video", run_wan, wan_fields(wan.FLF_MODE, True, last_frame=True),
             note="Wan 2.2 A14B com início e fim (nó WanFirstLastFrameToVideo do ComfyUI). Grafo aceito pelo ComfyUI real; nada gerado em GPU ainda."),
         App("animate", "Foto em movimento", "Vídeo", "Anime uma foto com movimento e câmera.", "video", run_wan, wan_fields(wan.IMAGE_MODE, True),
             note="No primeiro uso o Studio baixa os pesos do modelo escolhido (o tamanho aparece em cada opção)."),
@@ -1504,7 +1730,7 @@ def build_registry():
                        dict(id="lama", type="switch", label="Preencher cabelo com LaMa", default=True, advanced=True),
                        dict(id="seed", type="number", label="Seed (-1 = aleatória)", default=-1, advanced=True)],
             min_vram=8, note="Camadas por imagem variam; o app não promete um número fixo. Pesos LayerDiff: licença OpenRAIL++."),
-        App("factory", "Fábrica de vídeo", "Vídeo", "Roteiro em vídeo vertical com cache por etapa: edite uma cena e só ela refaz.", "workflow", run_factory,
+        App("factory", "Fábrica de vídeo", "Vídeo", "Transforme um roteiro em vídeo vertical, com cenas desenhadas ou geradas e narração opcional.", "workflow", run_factory,
             lambda t: [dict(id="script", type="textarea", label="Roteiro (JSON de beats)", default="", rows=10,
                             help="Vazio usa o exemplo «What if the Sun went out?» (modo desenhado, sem gerar imagens)."),
                        dict(id="title", type="text", label="Nome do episódio", default="", advanced=True),
@@ -1534,6 +1760,35 @@ def build_registry():
                        dict(id="focus", type="hidden", default=[0.5, 0.5]),
                        dict(id="format", type="chips", label="Formato", default="PNG", options=[opt(v, v) for v in finish.FORMATS], advanced=True)],
             lane="cpu"),
+        App("chroma", "Trocar fundo (chroma)", "Vídeo", "Substitua o fundo da tomada por uma imagem ou um vídeo.", "finish", run_chroma,
+            lambda t: [dict(id="video", type="files", label="Tomada com fundo de cor uniforme", accept="video", max=1, min=1),
+                       dict(id="background", type="files", label="Novo cenário (imagem ou vídeo)", accept="image,video", max=1, min=1),
+                       dict(id="background_in", type="number", label="Início do cenário (s)", default=0, min=0, step=0.01),
+                       dict(id="background_loop", type="switch", label="Repetir cenário em vídeo", default=False,
+                            help="Disponível quando o cenário começa em zero."),
+                       *[dict(id=f"background_{side}_{axis}", type="slider",
+                              label=f"{label} {moment}", default=chroma.BACKGROUND_MOTION[f"{side}_{axis}"],
+                              min=1 if axis == "zoom" else 0, max=2 if axis == "zoom" else 1, step=.01,
+                              advanced=True)
+                         for side, moment in (("start", "no início"), ("end", "no fim"))
+                         for axis, label in (("zoom", "Zoom"), ("x", "Posição horizontal"), ("y", "Posição vertical"))],
+                       dict(id="background_keyframes", type="hidden", default=[]),
+                       dict(id="key_color", type="text", label="Cor do fundo", default="#00ff00",
+                            help="Use a cor do fundo em hexadecimal, por exemplo #00b140."),
+                       dict(id="similarity", type="slider", label="Similaridade da cor", default=0.20, min=0.01, max=1, step=0.01,
+                            help="Ao escolher a cor da tomada, comece com um valor baixo para preservar roupas e pele."),
+                       dict(id="blend", type="slider", label="Suavidade das bordas", default=0.10, min=0, max=1, step=0.01),
+                       dict(id="despill", type="switch", label="Reduzir reflexo do fundo", default=True, help="Reduz o reflexo quando a cor da tela é verde ou azul."),
+                       dict(id="external_matte", type="files", label="Máscara externa (opcional)", accept="video", max=1, min=0, advanced=True,
+                            help="Use um vídeo na mesma resolução e com os mesmos tempos de quadro da tomada. Branco preserva o sujeito, preto revela o cenário e cinza suaviza o recorte."),
+                       dict(id="preserve_audio", type="switch", label="Manter áudio da tomada", default=True),
+                       dict(id="exclusion_boxes", type="boxes", label="Áreas para remover (opcional)", max=16, optional=True, advanced=True,
+                            help="Marque equipamentos fora do sujeito, defina quando a caixa deve agir e ajuste a posição ao longo da tomada."),
+                       dict(id="matte_preview", type="switch", label="Mostrar máscara", default=False,
+                            help="Exibe o recorte do primeiro quadro. Branco mantém a área, preto revela o cenário."),
+                       dict(id="matte_video", type="switch", label="Gerar vídeo da máscara", default=False, advanced=True,
+                            help="Revise o recorte durante toda a tomada e baixe a máscara em MP4.")], lane="cpu",
+            note="O cenário preenche o quadro com corte central. Se você mantiver o som da tomada, o app o converte para AAC."),
         App("clip", "Cortar vídeo", "Vídeo", "Recorte o trecho e ajuste a proporção.", "finish", partial(run_clip, mode=finish.CLIP),
             lambda t: [dict(id="video", type="files", label="Vídeo", accept="video", max=1, min=1),
                        dict(id="start", type="number", label="Início (s)", default=0),
@@ -1567,7 +1822,8 @@ def build_registry():
                        dict(id="quality", type="chips", label="Resolução", default=480, options=[opt(480, "480"), opt(768, "768")]),
                        dict(id="direction", type="textarea", label="Direção adicional", default="", rows=2, advanced=True),
                        dict(id="seed", type="number", label="Seed", default=-1, advanced=True)],
-            min_vram=90, offload=True, note="Pensado para uma GPU da classe de 96 GB. Em placa menor o ComfyUI move os pesos para a RAM e o disco: roda, mas bem mais devagar e pedindo muita RAM livre; nada foi gerado ainda."),
+            min_vram=openjutsu.MIN_GPU_BYTES // (1024**3),
+            note="O worker exige uma GPU da classe de 96 GB e seleciona a maior pessoa no quadro inicial. Use um clipe com um único sujeito em destaque."),
         App("workflow", "Workflow ComfyUI", "Avançado", "Execute um grafo em API JSON.", "workflow", run_workflow,
             lambda t: [dict(id="graph", type="files", label="Workflow API JSON", accept=".json", max=1, min=1),
                        dict(id="media", type="files", label="Mídias de entrada", accept="image,video,audio", max=8, min=0)]),

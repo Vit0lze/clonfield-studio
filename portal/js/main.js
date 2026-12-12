@@ -2,20 +2,20 @@ import { api, session, store, events, isFinal } from "./api.js";
 import { h, icon, clear, toast, purgeLegacyCovers } from "./ui.js";
 purgeLegacyCovers();
 import { connectView } from "./views/connect.js";
-import { homeView } from "./views/home.js";
+import { homeView } from "./views/home.js?v=1";
 import { appsView } from "./views/apps.js";
-import { appView } from "./views/app.js";
+import { appView } from "./views/app.js?v=106";
 import { modelDetail } from "./views/models.js";
 import { libraryView } from "./views/library.js";
-import { historyView } from "./views/history.js";
-import { jobsView } from "./views/jobs.js";
+import { historyView } from "./views/history.js?v=1";
+import { jobsView } from "./views/jobs.js?v=1";
 import { systemView } from "./views/system.js";
 import { chatView } from "./views/chat.js";
 import { capabilitiesView } from "./views/capabilities.js";
 import { castView } from "./views/cast.js";
-import { assetsView } from "./views/assets.js";
-import { cinemaView } from "./views/cinema.js";
-import { flowsView } from "./views/flows.js";
+import { assetsView } from "./views/assets.js?v=109";
+import { cinemaView } from "./views/cinema.js?v=111";
+import { flowsView } from "./views/flows.js?v=99";
 import { loadFavs } from "./favs.js";
 import { installPalette } from "./palette.js";
 
@@ -75,7 +75,14 @@ async function route() {
   try {
     let next;
     if (head === "") next = await homeView(navigate);
-    else if (head === "apps") next = arg ? await appView(arg, navigate) : await appsView();
+    else if (head === "apps") {
+      const [, , action, ident, ordinal] = parts;
+      const canReopen = ["chroma", "openjutsu"].includes(arg);
+      const take = ["create", "text2video", "animate", "flf2v"].includes(arg) && /^\d+$/.test(ordinal || "") ? Number(ordinal) : null;
+      const job = (canReopen || wanTake) && action === "edit" ? ident : null;
+      const version = canReopen && action === "version" ? ident : null;
+      next = arg ? await appView(arg, navigate, job, version, take) : await appsView();
+    }
     else if (head === "models" && arg) next = await modelDetail(arg, navigate);
     else if (head === "library" || head === "models") next = await libraryView(navigate, arg);
     else if (head === "loras") next = await libraryView(navigate, "lora");
@@ -103,6 +110,9 @@ async function route() {
 installPalette(navigate);
 function start() {
   clearInterval(poll);
+  token++;
+  page?.destroy?.();
+  page = null;
   if (!session.ready) {
     shell = null;
     clear(root).append(connectView(() => start()));

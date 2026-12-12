@@ -38,7 +38,7 @@ class PortalAPI:
                     (b"vary", b"Origin")]
             if scope["method"] == "OPTIONS":
                 await Response(status_code=204, headers={
-                    "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
                     "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Max-Age": "600"})(scope, receive, send)
                 return
             inner_send = send

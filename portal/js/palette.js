@@ -8,10 +8,12 @@ const PAGES = [["#/", "Início", "home"], ["#/chat", "Chat", "comment"], ["#/app
   ["#/library/encoder", "Biblioteca · Encoders de texto", "cube"], ["#/history", "Histórico", "clock"], ["#/jobs", "Fila", "clock"], ["#/system", "Sistema e benchmark", "cpu"]];
 
 export function installPalette(navigate) {
-  let overlay = null;
+  let overlay = null, opening = false;
   async function open() {
-    if (overlay) return;
+    if (overlay || opening) return;
+    opening = true;
     const apps = await store.loadApps().catch(() => []);
+    opening = false;
     const entries = [...PAGES.map(([hash, label, ic]) => ({ hash, label, ic, kind: "Ir para" })),
       ...[...apps].sort((a, b) => Number(isFav("app", b.id)) - Number(isFav("app", a.id))).map(a => ({ hash: `#/apps/${a.id}`, label: a.title, app: a.id, kind: isFav("app", a.id) ? "App ★" : "App", sub: a.tagline }))];
     let active = 0, shown = entries;

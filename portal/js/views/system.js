@@ -3,6 +3,7 @@ import { h, icon, clear, toast } from "../ui.js";
 
 export async function systemView() {
   const root = h("div", { class: "view" });
+  let follower = null, destroyed = false;
   const [info, logs] = await Promise.all([api.get("/system"), api.get("/logs").catch(() => ({ worker: "" }))]);
   const t = info.tier;
   const bar = (p) => h("div", { class: "bar" }, h("i", { style: { "--p": Math.min(1, Math.max(0, p)) } }));
@@ -23,7 +24,8 @@ export async function systemView() {
     speedBtn.disabled = true; speed.textContent = "Enviando…";
     try {
       const job = await api.post("/jobs", { app: "benchmark", params: {} });
-      api.follow(job.id, async snap => {
+      if (destroyed) return;
+      follower = api.follow(job.id, async snap => {
         speed.textContent = isFinal(snap.status) ? (snap.message || snap.desc) : snap.desc;
         if (isFinal(snap.status)) { speedBtn.disabled = false; paint(await api.get("/benchmarks").catch(() => [])); }
       });
@@ -52,5 +54,5 @@ export async function systemView() {
         speed, table),
       h("section", { class: "panel", style: { gridColumn: "1 / -1" } }, h("h3", null, "Log do worker"), logBox)));
   logBox.scrollTop = logBox.scrollHeight;
-  return { el: root };
+  return { el: root, destroy() { destroyed = true; follower?.stop(); } };
 }

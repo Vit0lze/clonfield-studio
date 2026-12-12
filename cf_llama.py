@@ -74,11 +74,15 @@ def prepare(base, key=DEFAULT, progress=None):
     spec = MODELS[key]
     dest = target(base, key)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.is_file():
+    downloaded = not dest.is_file()
+    if downloaded:
         download.fetch_hf(spec["repo"], spec["file"], dest, revision=spec["revision"], token=os.environ.get("HF_TOKEN") or None, progress=progress)
-    if sha256_of(dest) != spec["sha256"]:
-        dest.unlink(missing_ok=True)
-        raise ValueError(f"SHA-256 de {spec['file']} diferente do publicado; o arquivo foi removido.")
+    try:
+        download.verify_weight(dest, spec["size"], spec["sha256"])
+    except ValueError:
+        if downloaded:
+            dest.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -105,11 +109,15 @@ def install_binary(base, variant="cuda12", progress=None):
         spec = BINARIES[part]
         archive = Path(base) / "llama" / spec["file"]
         archive.parent.mkdir(parents=True, exist_ok=True)
-        if not archive.is_file():
+        downloaded = not archive.is_file()
+        if downloaded:
             download.fetch(RELEASE + spec["file"], archive, label=spec["file"], progress=progress)
-        if sha256_of(archive) != spec["sha256"]:
-            archive.unlink(missing_ok=True)
-            raise ValueError(f"SHA-256 de {spec['file']} diferente do publicado pelo GitHub; o arquivo foi removido.")
+        try:
+            download.verify_weight(archive, spec["size"], spec["sha256"])
+        except ValueError:
+            if downloaded:
+                archive.unlink(missing_ok=True)
+            raise
         folder.mkdir(parents=True, exist_ok=True)
         safe_extract(archive, folder)
     found = next(folder.rglob("llama-server"), None)

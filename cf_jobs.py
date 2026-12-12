@@ -12,7 +12,7 @@ import cf_workflows as workflows
 FINAL = ("concluído", "falhou", "cancelado", "travado")
 KINDS = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".gif": "image", ".avif": "image",
          ".bmp": "image", ".mp4": "video", ".webm": "video", ".mkv": "video", ".mov": "video",
-         ".wav": "audio", ".mp3": "audio", ".flac": "audio", ".ogg": "audio", ".m4a": "audio"}
+         ".wav": "audio", ".mp3": "audio", ".flac": "audio", ".ogg": "audio", ".opus": "audio", ".m4a": "audio"}
 
 
 class Effect:
@@ -41,8 +41,13 @@ class Job:
         self.results, self.created = [], time.time()
         self.outcome = "media"
         self.started = self.finished = None
+        self.on_cancel = None
+        self.on_finish = None
+        self.require_all_files = False
+        self.committed = False  # guarded by manager.cv
         self.control = workflows.Control()
         self.version = 0
+        self.persistence_warning = False
         self.lock = threading.Lock()
 
     def update(self, **fields):
@@ -56,7 +61,8 @@ class Job:
                 "fraction": round(self.fraction, 4), "desc": self.desc, "message": self.message,
                 "results": self.results, "created": self.created, "started": self.started,
                 "finished": self.finished, "lane": self.lane, "position": position,
-                "params": self.params, "version": self.version, "outcome": self.outcome}
+                "params": self.params, "version": self.version, "outcome": self.outcome,
+                "persistence_warning": self.persistence_warning}
 
 
 class Context:
@@ -78,6 +84,14 @@ class Context:
         if self.control.cancelled:
             raise JobError("Cancelado por você.", "cancelado")
 
+    def commit(self):
+        """Linearization point for publication: cancellation cannot win after this."""
+        with self.manager.cv:
+            if self.job.committed:
+                return
+            self.check()
+            self.job.committed = True
+
 
 class Manager:
     def __init__(self, out_dir, cpu_workers=2):
@@ -87,6 +101,7 @@ class Manager:
         self.jobs, self.order = {}, deque(maxlen=500)
         self.queues = {"gpu": deque(), "cpu": deque()}
         self.cv = threading.Condition()
+        self.gpu_gate = threading.RLock()  # coordinates a planner with the GPU lane
         self.gpu_active = False  # True from the moment a GPU job is picked until it ends
         self.before_gpu = None   # callable() -> True/False/None: unload the text model first (False = it is still loaded)
         self.save_lock = threading.Lock()
@@ -119,14 +134,30 @@ class Manager:
             path = self.store / f"{job.id}.json"
             tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
             try:
-                tmp.write_text(json.dumps(job.snapshot(), ensure_ascii=False), encoding="utf-8")
+                snapshot = job.snapshot()
+                # A successful replacement records the recovered state in the file itself.
+                snapshot["persistence_warning"] = False
+                tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
                 tmp.replace(path)
             except OSError:
-                tmp.unlink(missing_ok=True)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if not job.persistence_warning:
+                    job.update(persistence_warning=True)
+            else:
+                if job.persistence_warning:
+                    job.update(persistence_warning=False)
 
-    def submit(self, app, title, params, lane, runner):
+    def submit(self, app, title, params, lane, runner, *, prepare=None, on_cancel=None, on_finish=None, require_all_files=False):
         job = Job(app, title, params, lane)
+        job.on_cancel = on_cancel
+        job.on_finish = on_finish
+        job.require_all_files = require_all_files
         with self.cv:
+            if prepare is not None:
+                prepare(job)
             self.jobs[job.id] = job
             self.order.append(job.id)
             self.runners[job.id] = runner
@@ -134,6 +165,28 @@ class Manager:
             self.cv.notify_all()
         self._save(job)
         return job
+
+    def _notify_cancel(self, job):
+        callback, job.on_cancel = job.on_cancel, None
+        if callback is not None:
+            try:
+                callback(job)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+
+    def _notify_finished(self, job):
+        if job.status == "cancelado":
+            self._notify_cancel(job)
+        else:
+            job.on_cancel = None
+        callback, job.on_finish = job.on_finish, None
+        if callback is not None:
+            try:
+                callback(job)
+            except Exception:
+                import traceback
+                traceback.print_exc()
 
     def position(self, job):
         queue = self.queues.get(job.lane, ())
@@ -149,16 +202,18 @@ class Manager:
         return [self.jobs[i] for i in reversed(self.order) if i in self.jobs][:limit]
 
     def cancel(self, job_id):
-        job = self.jobs.get(job_id)
-        if not job or job.status in FINAL:
-            return False
         with self.cv:
+            job = self.jobs.get(job_id)
+            if not job or job.status in FINAL or job.committed:
+                return False
             if job.id in self.queues[job.lane]:
                 self.queues[job.lane].remove(job.id)
+                self.runners.pop(job.id, None)
                 job.update(status="cancelado", message="Cancelado antes de começar.", finished=time.time(), desc="Cancelado")
                 self._save(job)
+                self._notify_finished(job)
                 return True
-        job.control.cancelled = True
+            job.control.cancelled = True
         if job.lane == "gpu" and job.control.prompt_id:  # without an id /interrupt stops WHATEVER runs (another owner's prompt)
             workflows.interrupt(job.control.prompt_id)
         return True
@@ -167,7 +222,6 @@ class Manager:
         cancelled = 0
         for job in list(self.jobs.values()):
             cancelled += bool(self.cancel(job.id))
-        workflows.clear_orphans()
         return cancelled
 
     def _loop(self, lane):
@@ -177,40 +231,59 @@ class Manager:
                     self.cv.wait()
                 job = self.jobs[self.queues[lane].popleft()]
                 runner = self.runners.pop(job.id, None)
-            if job.control.cancelled or runner is None:
-                continue
-            job.update(status="executando", started=time.time(), desc="Preparando")
+                if job.control.cancelled or runner is None:
+                    job.update(status="cancelado", message="Cancelado antes de começar.", finished=time.time(), desc="Cancelado")
+                    self._save(job)
+                    self._notify_finished(job)
+                    continue
+                job.update(status="executando", started=time.time(), desc="Preparando")
             self._save(job)
             ctx = Context(job, self.out_dir, self)
             if lane == "gpu":
+                self.gpu_gate.acquire()
                 self.gpu_active = True
             try:
+                ctx.check()
                 if lane == "gpu" and self.before_gpu is not None:
                     job.update(desc="Liberando a GPU do modelo de texto")
-                    if self.before_gpu() is False:
-                        raise JobError("O modelo de texto continua carregado na GPU e o job de vídeo/imagem poderia derrubar o worker por falta de memória. Espere alguns segundos e tente de novo.")
+                    if self.before_gpu() is not True:
+                        raise JobError("Não foi possível confirmar que o modelo de texto liberou a GPU. Aguarde o llama adormecer ou pare o Colibri antes de gerar mídia.")
+                ctx.check()
                 outcome = runner(ctx)
+                ctx.check()
                 if isinstance(outcome, Effect):
-                    job.update(status="concluído", fraction=1.0, desc="Concluído", results=[], message=outcome.note, outcome=outcome.kind)
+                    ctx.commit()
+                    completed = dict(status="concluído", fraction=1.0, desc="Concluído", results=[], message=outcome.note, outcome=outcome.kind)
                 else:
                     files = list(outcome or [])
                     results = self._publish(job, files)
                     if not results:
+                        ctx.check()
                         raise JobError("O job terminou sem nenhum arquivo de resultado." + (
                             f" {len(files)} arquivo(s) fora da pasta de saída ou inexistente(s) foram descartados." if files else ""))
                     dropped = len(files) - len(results)
-                    job.update(status="concluído", fraction=1.0, desc="Concluído", results=results,
-                               message=f"{dropped} arquivo(s) fora da pasta de saída ou inexistente(s) não foram publicados." if dropped else "")
+                    if dropped and job.require_all_files:
+                        raise JobError(f"A exportação ficou incompleta. {dropped} arquivo(s) não puderam ser publicados.")
+                    message = job.message
+                    if dropped:
+                        notice = f"{dropped} arquivo(s) fora da pasta de saída ou inexistente(s) não foram publicados."
+                        message = f"{message} {notice}".strip()
+                    ctx.commit()
+                    completed = dict(status="concluído", fraction=1.0, desc="Concluído", results=results, message=message)
             except JobError as exc:
-                job.update(status=exc.status, message=str(exc), desc=exc.status.capitalize())
-            except Exception as exc:  # a failed runner must never kill the lane
+                completed = dict(status=exc.status, message=str(exc), desc=exc.status.capitalize())
+            except (Exception, SystemExit) as exc:  # vendored CLI functions may use SystemExit for setup errors
                 import traceback
                 traceback.print_exc()
-                job.update(status="falhou", message=f"{type(exc).__name__}: {exc}", desc="Falhou")
-            if lane == "gpu":
-                self.gpu_active = False
-            job.update(finished=time.time())
-            self._save(job)
+                completed = dict(status="falhou", message=f"{type(exc).__name__}: {exc}", desc="Falhou")
+            finally:
+                if lane == "gpu":
+                    self.gpu_active = False
+                    self.gpu_gate.release()
+            with self.cv:
+                job.update(finished=time.time(), **completed)
+                self._save(job)
+            self._notify_finished(job)
 
     def _publish(self, job, files):
         results = []

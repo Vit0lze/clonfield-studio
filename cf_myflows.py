@@ -10,7 +10,9 @@ STATE (honest): a saved flow is user-made, so it carries CÓDIGO ESCRITO until t
 import copy
 import json
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import cf_capabilities as caps
@@ -18,6 +20,7 @@ import cf_dag as dag
 import cf_recipes
 
 MAX_FLOWS = 50
+_save_lock = threading.Lock()
 GROUP = "Meus fluxos"
 PARAM_KINDS = {"number": "number", "enum": "enum", "bool": "bool", "string": "text"}
 
@@ -51,7 +54,9 @@ def _media_slots(graph, registry, resolve_media):
             if key not in by_media:
                 port = _port(registry, node, name)
                 found = resolve_media(key[0]) if resolve_media else None
-                base_kind = (port.type if port else None) or (found or {}).get("type") or "image"
+                actual_kind = (found or {}).get("type")
+                base_kind = actual_kind if port is None or port.accepts(actual_kind) else port.type
+                base_kind = base_kind or (port.type if port else "image")
                 if base_kind not in ("image", "video"):
                     raise ValueError(f"«{node['id']}.{name}» recebe {base_kind}; só imagens e vídeos viram campos do formulário")
                 many = isinstance(value, list) and len(value) > 1 or bool(port and port.many)
@@ -115,23 +120,34 @@ def save(base, registry, graph, title, tagline="", expose=(), resolve_media=None
     if not report["ok"]:
         raise ValueError("O grafo não é válido: " + "; ".join(e["message"] for e in report["errors"][:3]))
     flow_id = make_id(title)
-    existing = {p.stem for p in folder(base).glob("*.json")} if folder(base).is_dir() else set()
-    if flow_id not in existing and len(existing) >= MAX_FLOWS:
-        raise ValueError(f"Já existem {MAX_FLOWS} fluxos salvos; apague algum antes.")
     template, slots = _media_slots(graph, registry, resolve_media)
     fields = _exposed(registry, template, expose)
     body = dict(id=flow_id, title=title, tagline=str(tagline or "").strip()[:200] or f"Fluxo salvo com {len(graph['nodes'])} passos.", template=template, slots=slots,
                 fields=fields, lane=report["resources"]["lane"], saved=time.time())
-    folder(base).mkdir(parents=True, exist_ok=True)
-    (folder(base) / f"{flow_id}.json").write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+    directory = folder(base)
+    with _save_lock:
+        existing = {p.stem for p in directory.glob("*.json")}
+        if flow_id not in existing and len(existing) >= MAX_FLOWS:
+            raise ValueError(f"Já existem {MAX_FLOWS} fluxos salvos; apague algum antes.")
+        directory.mkdir(parents=True, exist_ok=True)
+        partial = directory / f".{flow_id}.{uuid.uuid4().hex}.part"
+        try:
+            partial.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+            partial.replace(directory / f"{flow_id}.json")
+        finally:
+            partial.unlink(missing_ok=True)
     return recipe_from(body).public() | dict(replaced=flow_id in existing)
 
 
 def delete(base, flow_id):
     path = folder(base) / f"{flow_id}.json"
-    if not re.fullmatch(r"meu_[a-z0-9_]{1,60}", flow_id) or not path.is_file():
+    if not re.fullmatch(r"meu_[a-z0-9_]{1,60}", flow_id):
         raise KeyError(flow_id)
-    path.unlink()
+    with _save_lock:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            raise KeyError(flow_id) from None
 
 
 def build_graph(body, values):

@@ -87,8 +87,20 @@ def install_engine(base, cuda=None):
         raise ValueError(f"O colibri clonado está em {head[:10]}, não no commit fixado {COMMIT[:10]}; apague {src} e tente de novo.")
     cuda = shutil.which("nvcc") is not None if cuda is None else cuda
     engine = src / "c" / "qwen36"
-    if not engine.is_file():
+    variant = "cuda" if cuda else "cpu"
+    marker = src / "c" / ".clonfield-qwen36-variant"
+    try:
+        previous = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        previous = None
+    if not engine.is_file() or previous != variant:
+        # Build objects may depend on CUDA flags; clean before changing an unknown or different build.
+        marker.unlink(missing_ok=True)
+        run(["make", "clean"], src / "c")
         run(["make", "-j", str(os.cpu_count() or 2), "qwen36"] + (["CUDA=1"] if cuda else []), src / "c")
+        if not engine.is_file():
+            raise RuntimeError("A compilação do Colibri não produziu o executável qwen36.")
+        marker.write_text(variant, encoding="utf-8")
     return engine
 
 
@@ -97,11 +109,15 @@ def prepare(base, key=DEFAULT, progress=None):
     spec = MODELS[key]
     gguf = gguf_path(base, key)
     gguf.parent.mkdir(parents=True, exist_ok=True)
-    if not gguf.is_file():
+    downloaded = not gguf.is_file()
+    if downloaded:
         download.fetch_hf(spec["repo"], spec["file"], gguf, revision=spec["revision"], token=os.environ.get("HF_TOKEN") or None, progress=progress)
-    if sha256_of(gguf) != spec["sha256"]:
-        gguf.unlink(missing_ok=True)
-        raise ValueError(f"SHA-256 de {spec['file']} diferente do publicado; o arquivo foi removido.")
+    try:
+        download.verify_weight(gguf, spec["size"], spec["sha256"])
+    except ValueError:
+        if downloaded:
+            gguf.unlink(missing_ok=True)
+        raise
     folder = model_dir(base, key)
     if not (folder / "config.json").is_file():
         run([sys.executable, str(src_dir(base) / "c" / "coli"), "import", str(gguf)], src_dir(base) / "c", timeout=900)
@@ -112,8 +128,67 @@ def server_command(base, key=DEFAULT, port=PORT):
     return [sys.executable, str(src_dir(base) / "c" / "coli"), "serve", "--host", "127.0.0.1", "--port", str(port), "--model", str(model_dir(base, key))]
 
 
+def _listening_inodes(port):
+    """Linux socket inodes listening on this TCP port, including wildcard addresses."""
+    inodes = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if not table.exists():
+            continue
+        for row in table.read_text().splitlines()[1:]:
+            cols = row.split()
+            if len(cols) > 9 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(cols[9])
+    return inodes
+
+
+def _owns_listener(pid, port):
+    """Only accept a listener held by the launched process or one of its descendants."""
+    inodes = _listening_inodes(port)
+    descendants, parents = {pid}, {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            parents[int(entry.name)] = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    while True:
+        added = {child for child, parent in parents.items() if parent in descendants} - descendants
+        if not added:
+            break
+        descendants.update(added)
+    for child in descendants:
+        try:
+            for fd in (Path("/proc") / str(child) / "fd").iterdir():
+                try:
+                    ref = os.readlink(fd)
+                except OSError:
+                    continue
+                if ref.startswith("socket:[") and ref[8:-1] in inodes:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def start(base, key=DEFAULT, wait=600, port=PORT):
     """Start `coli serve` and point the Studio at it (CLONFIELD_COLIBRI_URL + CLONFIELD_LLM_BACKEND=colibri)."""
+    try:
+        if _listening_inodes(port):
+            raise ValueError(f"A porta {port} já está em uso. Escolha outra porta para o Colibri.")
+    except OSError as exc:
+        raise RuntimeError("Não foi possível verificar se a porta do Colibri está livre.") from exc
     command = server_command(base, key, port)
     env = dict(os.environ, Q36_KV_RING="0")  # LFM3's sliding-window ring can abort the engine on a rewind; every layer linear avoids it
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=src_dir(base) / "c")
@@ -122,25 +197,23 @@ def start(base, key=DEFAULT, wait=600, port=PORT):
         if process.poll() is not None:
             raise RuntimeError("coli serve encerrou; rode o comando à mão para ver o erro: " + " ".join(command))
         try:
-            if requests.get(url + "/health", timeout=2).json().get("status") == "ok":
-                os.environ["CLONFIELD_COLIBRI_URL"] = url
-                os.environ["CLONFIELD_LLM_BACKEND"] = "colibri"
-                return process
-        except (requests.RequestException, ValueError):
+            health = requests.get(url + "/health", timeout=2).json()
+            if isinstance(health, dict) and health.get("status") == "ok":
+                if process.poll() is None and _owns_listener(process.pid, port):
+                    os.environ["CLONFIELD_COLIBRI_URL"] = url
+                    os.environ["CLONFIELD_LLM_BACKEND"] = "colibri"
+                    return process
+        except (requests.RequestException, ValueError, OSError):
             pass
         time.sleep(1)
-    process.terminate()
-    raise RuntimeError(f"coli serve não respondeu em {wait} s")
+    _stop_process(process)
+    raise RuntimeError(f"coli serve não respondeu em {wait} s ou não foi possível confirmar que a porta pertence ao processo iniciado.")
 
 
 def stop(process):
     """Free RAM/VRAM before ComfyUI needs it."""
-    if process and process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            process.kill()
+    if process:
+        _stop_process(process)
     for name in ("CLONFIELD_COLIBRI_URL", "CLONFIELD_LLM_BACKEND"):
         os.environ.pop(name, None)
 

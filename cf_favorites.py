@@ -18,9 +18,14 @@ def path(base):
 def load(base):
     try:
         items = json.loads(path(base).read_text(encoding="utf-8"))
-        return [i for i in items if isinstance(i, dict) and i.get("kind") in KINDS and isinstance(i.get("id"), str)]
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError) as exc:
+        raise ValueError("Não consegui ler os Favoritos. O arquivo foi preservado.") from exc
+    if not isinstance(items, list) or any(not isinstance(i, dict) or not isinstance(i.get("kind"), str)
+                                          or i["kind"] not in KINDS or not isinstance(i.get("id"), str) for i in items):
+        raise ValueError("O arquivo de Favoritos tem formato inválido. O arquivo foi preservado.")
+    return items
 
 
 def clean_meta(meta):

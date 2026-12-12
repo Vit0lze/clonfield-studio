@@ -1,10 +1,13 @@
 """LoRA library: local files plus the pinned Hugging Face catalog, tagged by model family."""
 
 import json
+import hashlib
 import os
 import re
 import shutil
 import struct
+import threading
+import uuid
 from pathlib import Path
 
 import cf_download as download
@@ -101,6 +104,7 @@ LABELS = {"qwen21": "Qwen Image 2.1", "flux2": "FLUX.2", "flux3": "FLUX.3", "kre
 NAME_HINTS = (("flux2", r"flux[._ -]?2"), ("flux3", r"flux[._ -]?3"), ("qwen21", r"qwen"), ("krea2", r"krea"),
               ("z-image", r"z[-_ ]?image|zimage"), ("sd15", r"sd[-_ ]?1[._]?5|sd_v1"), ("sdxl", r"sdxl|\bxl\b"))
 ORDER = {"confirmada": 0, "provável": 1, "desconhecida": 2, "incompatível": 3}
+_link_lock = threading.Lock()
 
 
 def norm(key):
@@ -220,15 +224,36 @@ def link_civitai(base, entry, source, families, covers, page, adult=False):
     directory = Path(base) / "loras"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / linked_name(entry["name"], entry["version"])
-    if not target.exists():
+    def sha(path):
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.digest()
+    with _link_lock:
+        if target.exists():
+            if not os.path.samefile(source, target) and sha(source) != sha(target):
+                raise ValueError("Outra LoRA com nome equivalente já existe; o arquivo e seus metadados foram preservados.")
+        else:
+            partial = directory / f".{uuid.uuid4().hex}.part"
+            try:
+                try:
+                    os.link(source, partial)
+                except OSError:
+                    shutil.copy2(source, partial)
+                partial.replace(target)
+            finally:
+                partial.unlink(missing_ok=True)
+        sidecar = target.with_suffix(".json")
+        partial = directory / f".{uuid.uuid4().hex}.part"
         try:
-            os.link(source, target)
-        except OSError:
-            shutil.copy2(source, target)
-    target.with_suffix(".json").write_text(json.dumps({
-        "title": entry["title"], "creator": entry.get("creator"), "model": entry["model"], "version": entry["version"],
-        "families": families, "covers": covers, "page": page, "revision": entry.get("revision"),
-        "adult": bool(adult), "file": entry.get("file"), "file_name": entry.get("name"), "sha256": entry.get("sha256"), "quant": entry.get("quant"), "size_bytes": entry.get("size_bytes")}, ensure_ascii=False), encoding="utf-8")
+            partial.write_text(json.dumps({
+                "title": entry["title"], "creator": entry.get("creator"), "model": entry["model"], "version": entry["version"],
+                "families": families, "covers": covers, "page": page, "revision": entry.get("revision"),
+                "adult": bool(adult), "file": entry.get("file"), "file_name": entry.get("name"), "sha256": entry.get("sha256"), "quant": entry.get("quant"), "size_bytes": entry.get("size_bytes")}, ensure_ascii=False), encoding="utf-8")
+            partial.replace(sidecar)
+        finally:
+            partial.unlink(missing_ok=True)
     return target
 
 

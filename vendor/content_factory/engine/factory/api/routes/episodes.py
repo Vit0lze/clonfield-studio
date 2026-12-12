@@ -107,7 +107,7 @@ def compose_episode(body: ComposeIn) -> dict:
     issues = compose.problems(script)
     if any(i.startswith("schema") for i in issues):
         raise HTTPException(400, "; ".join(issues))
-    slug = store.new_slug((script.get("title") or body.topic)[:60])
+    slug = store.reserve_slug((script.get("title") or body.topic)[:60])
     index = 1
     if body.series:
         index = 1 + max(

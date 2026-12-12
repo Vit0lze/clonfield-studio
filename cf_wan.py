@@ -13,6 +13,7 @@ conservative size limits below are NOT measured (BLOQUEADO_GPU).
 
 import os
 import secrets
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from cf_workflows import require_nodes
@@ -21,6 +22,7 @@ from cf_seedvr2 import upload_input
 TEXT_MODE = "Texto em vídeo"
 IMAGE_MODE = "Foto em movimento"
 FLF_MODE = "Entre dois quadros"  # first and last frame given: a transition, or a seamless loop when both are the same picture
+APP_IDS = ("text2video", "animate", "flf2v")
 
 WAN22 = ("Comfy-Org/Wan-2.2", "ee6f4a4073")
 WAN21 = ("Comfy-Org/Wan-2.1", "123acf1cc7")
@@ -111,6 +113,27 @@ def frames_for(seconds, fps):
     """Wan needs a length of 4n+1 frames (the VAE compresses time by 4). Round to the nearest valid length."""
     n = max(0, round((float(seconds) * int(fps) - 1) / 4))
     return int(4 * n + 1)
+
+
+def integer_control(value, label, low, high):
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"{label}: informe um número inteiro.") from None
+    if not number.is_finite() or number != number.to_integral_value() or not low <= number <= high:
+        raise ValueError(f"{label}: escolha um inteiro entre {low} e {high}.")
+    return int(number)
+
+
+def generation_controls(params, default_fps, *, steps=(8, 40)):
+    """Keep fractional integers from silently changing before they reach the graph."""
+    fps = integer_control(params.get("fps", 0), "FPS", 0, FPS[1])
+    if fps and fps < FPS[0]:
+        raise ValueError(f"FPS: use zero para automático ou entre {FPS[0]} e {FPS[1]}.")
+    quantity = integer_control(params.get("variations", 1), "Variações", 1, 4)
+    seed = integer_control(params.get("seed", -1), "Seed", -1, 2**53 - quantity)
+    step_count = integer_control(params.get("steps", 20), "Passos", *steps)
+    return fps or default_fps, step_count, seed, quantity
 
 
 def budget(kind, vram_gb):
@@ -291,15 +314,13 @@ def prepare(session, graph, progress, *, image, model_key=DEFAULT_MODEL, mode=TE
     files = files_for(model_key, mode, fast)
     for index, (folder, repo, filename, revision, size, sha) in enumerate(files):
         target = root / folder / Path(filename).name
-        if not (target.is_file() and target.stat().st_size):
+        if not (target.exists() or target.is_symlink()):
             try:
                 cf_download.fetch_hf(repo, filename, target, revision=revision, token=os.environ.get("HF_TOKEN") or None,
                                      progress=(lambda f, desc=None, **_: progress((index + f) / len(files), desc=desc)) if progress else None)
             except cf_download.DownloadError as exc:
                 raise ValueError(str(exc)) from None
-        if abs(target.stat().st_size - size) > max(8_000_000, size // 50):
-            target.unlink(missing_ok=True)
-            raise ValueError(f"{target.name} baixou com tamanho diferente do publicado; removido. Tente de novo.")
+        cf_download.verify_weight(target, size, sha)
     if "56" in graph:
         graph["56"]["inputs"]["image"] = upload_input(session, image)
     if "59" in graph:  # the last frame; for a seamless loop it is the first picture again

@@ -14,25 +14,52 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 
 import requests
 
 DEFAULT_URL = "http://127.0.0.1:8080"
 COLIBRI_URL = "http://127.0.0.1:8000"
 _health = {"at": 0.0, "pick": None, "key": None}
-_served = {}
 
 
 class LLMError(Exception):
     pass
 
 
-_gpu = {"busy": lambda: False, "free_comfy": None}
+_gpu = {"busy": lambda: False, "free_comfy": None, "gate": None, "reserve": None}
 
 
 def set_gpu_guard(busy):
     """`busy()` is True while a GPU job runs; the text model is then refused instead of being woken into the job's VRAM and RAM."""
     _gpu["busy"] = busy
+
+
+def set_gpu_reservation(gate, reserve):
+    """Configure the shared job gate and the classic worker's reservation context."""
+    _gpu.update(gate=gate, reserve=reserve)
+
+
+@contextmanager
+def reserve_gpu():
+    """Reserve ownership for the entire model request; gate is always acquired before worker."""
+    gate, reserve = _gpu["gate"], _gpu["reserve"]
+    acquired = gate is None or gate.acquire(blocking=False)
+    if not acquired:
+        raise LLMError("A GPU está ocupada com um job. Tente novamente quando terminar.")
+    try:
+        if reserve is None:
+            ensure_gpu_free()
+            yield
+        else:
+            with reserve() as idle:
+                if not idle:
+                    raise LLMError("O ComfyUI está em uso ou aguarda confirmação de parada. Tente novamente quando terminar.")
+                ensure_gpu_free()
+                yield
+    finally:
+        if gate is not None:
+            gate.release()
 
 
 def set_comfy_release(free):
@@ -57,7 +84,8 @@ def ensure_gpu_free():
 def is_asleep(url, timeout=3):
     """True/False from llama-server's /props `is_sleeping` (model unloaded or not); None when the backend cannot say."""
     try:
-        value = requests.get(url + "/props", timeout=timeout).json().get("is_sleeping")
+        props = requests.get(url + "/props", timeout=timeout).json()
+        value = props.get("is_sleeping") if isinstance(props, dict) else None
     except (requests.RequestException, ValueError):
         return None
     return value if isinstance(value, bool) else None
@@ -134,19 +162,23 @@ def models():
     if os.environ.get("CLONFIELD_LLM_MODEL"):
         return [os.environ["CLONFIELD_LLM_MODEL"]]
     found = pick()
-    if found and found[0] == "colibri":  # colibri names the model it serves; ask once
-        if found[1] not in _served:
-            try:
-                _served[found[1]] = requests.get(found[1] + "/v1/models", timeout=3).json()["data"][0]["id"]
-            except (requests.RequestException, KeyError, IndexError, ValueError):
-                return ["colibri"]
-        return [_served[found[1]]]
+    if found and found[0] == "colibri":
+        # The server can restart with a different model at the same address.
+        try:
+            name = requests.get(found[1] + "/v1/models", timeout=3).json()["data"][0]["id"]
+            return [name] if isinstance(name, str) and name else ["colibri"]
+        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+            return ["colibri"]
     return ["qwen3.5-local"]
 
 
 def generate(system, user, timeout=180, attempts=2):
-    ensure_gpu_free()
     """Final text from the local model, with any <think> block removed."""
+    with reserve_gpu():
+        return _generate_reserved(system, user, timeout, attempts)
+
+
+def _generate_reserved(system, user, timeout, attempts):
     if not available():
         raise LLMError("Nenhum modelo local está rodando (llama-server ou colibri). Inicie-o na célula do Colab ou defina CLONFIELD_LLAMA_URL / CLONFIELD_COLIBRI_URL.")
     body = {"model": models()[0], "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.4, "max_tokens": 1200,

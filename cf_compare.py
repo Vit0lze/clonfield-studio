@@ -12,6 +12,8 @@ The sheet and the table are CPU-only code and are tested with real images.
 
 import json
 import time
+import threading
+import uuid
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -21,6 +23,7 @@ CELL_HEIGHT = 512
 CAPTION_LINES = 3
 GAP = 16
 FONT_PATHS = ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf")
+_history_lock = threading.Lock()
 
 
 def steps_of(preset, requested=0):
@@ -111,11 +114,21 @@ def record(items, prompt, gpu, vram_gb):
 
 def append_history(path, entry, keep=20):
     path = Path(path)
-    try:
-        history = json.loads(path.read_text())
-    except (OSError, ValueError):
-        history = []
-    path.write_text(json.dumps((history + [entry])[-keep:], ensure_ascii=False, indent=1))
+    with _history_lock:
+        try:
+            history = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            history = []
+        except (OSError, ValueError) as exc:
+            raise ValueError("Não consegui ler o histórico de comparações; o arquivo foi preservado.") from exc
+        if not isinstance(history, list):
+            raise ValueError("Histórico de comparações inválido; o arquivo foi preservado.")
+        partial = path.with_name(f".{path.name}.{uuid.uuid4().hex}.part")
+        try:
+            partial.write_text(json.dumps((history + [entry])[-keep:], ensure_ascii=False, indent=1), encoding="utf-8")
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
     return path
 
 

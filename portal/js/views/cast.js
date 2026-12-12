@@ -7,28 +7,45 @@ export async function castView() {
   const grid = h("div", { class: "cast-grid" });
   let items = await api.get("/cast");
   let picked = null;  // the uploaded picture for the form: { id, name }
+  let uploadRevision = 0, uploading = false, saving = false;
 
   const name = h("input", { class: "input", id: "cast-name", placeholder: "Marina", maxlength: 24, "aria-label": "Nome do personagem", autocomplete: "off" });
   const about = h("textarea", { class: "input", rows: 3, maxlength: 400, "aria-label": "Descrição do personagem", placeholder: "Mulher de 30 anos, cabelo ruivo curto, jaqueta jeans, sardas." });
   const file = h("input", { type: "file", accept: "image/*", hidden: true, "aria-label": "Imagem do personagem" });
   const status = h("span", { class: "muted" }, "Sem imagem: só a descrição entra no pedido.");
   const save = h("button", { class: "btn primary", type: "button", onclick: async () => {
+    if (uploading || saving) return;
+    saving = true;
     save.disabled = true;
+    pick.disabled = true;
     try {
       const made = await api.post("/cast/create", { name: name.value, description: about.value, upload: picked?.id || "" });
       items = [...items, made];
-      name.value = about.value = ""; picked = null; file.value = "";
+      name.value = about.value = ""; picked = null; file.value = ""; uploadRevision++;
       status.textContent = "Sem imagem: só a descrição entra no pedido.";
       toast(`@${made.name} entrou no elenco.`);
       paint();
-    } catch (error) { toast(error.message || "Não consegui salvar.", "err"); } finally { save.disabled = false; }
+    } catch (error) { toast(error.message || "Não consegui salvar.", "err"); } finally { saving = false; save.disabled = uploading; pick.disabled = false; }
   } }, icon("plus", "sm"), "Adicionar ao elenco");
   const pick = h("button", { class: "btn", type: "button", onclick: () => file.click() }, icon("image", "sm"), "Escolher imagem");
   file.addEventListener("change", async () => {
     const chosen = file.files?.[0];
     if (!chosen) return;
+    const revision = ++uploadRevision;
+    uploading = true;
+    picked = null;
+    save.disabled = true;
     status.textContent = "Enviando…";
-    try { picked = await api.upload(chosen); status.textContent = `Imagem: ${picked.name}`; } catch (error) { picked = null; status.textContent = error.message; }
+    try {
+      const sent = await api.upload(chosen);
+      if (revision !== uploadRevision) return;
+      picked = sent; status.textContent = `Imagem: ${picked.name}`;
+    } catch (error) {
+      if (revision !== uploadRevision) return;
+      picked = null; status.textContent = error.message;
+    } finally {
+      if (revision === uploadRevision) { uploading = false; save.disabled = saving; }
+    }
   });
 
   function paint() {

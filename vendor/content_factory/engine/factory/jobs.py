@@ -24,6 +24,7 @@ HEAVY = {"generate", "stages"}
 _lock = threading.Lock()
 _changed = threading.Condition()
 _version = 0
+_proc_lock = threading.Lock()
 _procs: dict[int, subprocess.Popen] = {}
 _cancelled: set[int] = set()
 _wake = threading.Event()
@@ -115,13 +116,17 @@ def submit(kind: str, slug: str | None = None, **params) -> int:
 
 
 def cancel(job_id: int) -> None:
-    _cancelled.add(job_id)
-    proc = _procs.get(job_id)
-    if proc and proc.poll() is None:
-        if os.name == "nt":
-            proc.terminate()
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
+    with _proc_lock:
+        _cancelled.add(job_id)
+        proc = _procs.get(job_id)
+        if proc and proc.poll() is None:
+            try:
+                if os.name == "nt":
+                    proc.terminate()
+                else:
+                    os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
     job = get(job_id)
     if job and job["status"] == "queued":
         _update(job_id, status="cancelled", finished=time.time())
@@ -146,17 +151,22 @@ def run_stages(job_id: int, slug: str, stages: list[str], log: Callable[[str], N
         kw: dict = (
             {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         )
-        proc = subprocess.Popen(
-            cmd,
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **kw,
-        )
-        _procs[job_id] = proc
+        # Cancellation and registering the subprocess must be atomic: otherwise a
+        # cancellation between Popen and _procs assignment cannot signal the child.
+        with _proc_lock:
+            if job_id in _cancelled:
+                raise InterruptedError
+            proc = subprocess.Popen(
+                cmd,
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **kw,
+            )
+            _procs[job_id] = proc
         done_frames = total_frames = 0
         tail: list[str] = []
         for raw in proc.stdout:  # type: ignore[union-attr]
@@ -173,7 +183,8 @@ def run_stages(job_id: int, slug: str, stages: list[str], log: Callable[[str], N
                 frac = done_frames / max(total_frames, 1)
                 _update(job_id, progress=(k + min(frac, 1)) / len(stages))
         proc.wait()
-        _procs.pop(job_id, None)
+        with _proc_lock:
+            _procs.pop(job_id, None)
         if job_id in _cancelled:
             raise InterruptedError
         if proc.returncode != 0:

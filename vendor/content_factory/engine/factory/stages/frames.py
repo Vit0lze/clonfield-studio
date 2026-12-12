@@ -70,14 +70,16 @@ def run(ep: Episode, profile: dict) -> None:
     cast = _cast(ep)[1]
     raw = [d / f"{i:02d}.png" for i in range(1, len(prompts) + 1)]
 
-    keys = [digest(prompts[0], *cast)]
+    identity = profile.get("clonfield_cache_identity")
+    extra = () if identity is None else (identity,)
+    keys = [digest(prompts[0], *cast, *extra)]
     if not fresh(raw[0], keys[0]):
         errors = run_jobs([ImageJob(prompts[0], raw[0], refs=cast)], profile["providers"]["image"])
         if errors:
             raise SystemExit("style frame failed: " + errors[0])
         mark(raw[0], keys[0])
 
-    keys += [digest(p, raw[0], *cast) for p in prompts[1:]]
+    keys += [digest(p, raw[0], *cast, *extra) for p in prompts[1:]]
     todo = [
         ImageJob(prompts[i], raw[i], refs=[raw[0], *cast]) for i in range(1, len(raw)) if not fresh(raw[i], keys[i])
     ]

@@ -1,6 +1,7 @@
 """Fetch version-pinned Civitai files into a runtime cache."""
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -13,6 +14,14 @@ ROOT = Path(__file__).resolve().parent
 # civitai.red lists the full catalog (adult models included); civitai.com hides them. Override with CLONFIELD_CIVITAI_HOST.
 HOST = os.environ.get("CLONFIELD_CIVITAI_HOST", "civitai.red")
 API = f"https://{HOST}"
+
+
+def sha256_matches(path, expected):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest().casefold() == str(expected).casefold()
 
 
 class CivitaiHTTPError(ValueError):
@@ -70,6 +79,8 @@ def fetch(session, entry, token, root):
     destination.parent.mkdir(parents=True, exist_ok=True)
     expected = next((value for key, value in (file.get("hashes") or {}).items() if key.upper() == "SHA256"), None)
     if destination.is_file() and destination.stat().st_size:
+        if expected and not sha256_matches(destination, expected):
+            raise ValueError("O arquivo existente não confere com o SHA-256 da versão.")
         return destination
     partial = destination.with_suffix(destination.suffix + ".part")
     try:
@@ -79,7 +90,6 @@ def fetch(session, entry, token, root):
             raise ValueError("URL inicial de download fora dos domínios Civitai.")
         if parsed.netloc != HOST:
             url = parsed._replace(netloc=HOST).geturl()
-        import hashlib
         digest = hashlib.sha256()
         print(f"{version}: iniciando transferência de {name}", flush=True)
         with request(session, url, token, stream=True) as response, partial.open("wb") as output:

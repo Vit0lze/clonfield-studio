@@ -1,6 +1,7 @@
 """Meus fluxos: a graph the agent composed is saved as a reusable recipe (media -> form slots, chosen params -> fields) and runs on other files."""
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -32,6 +33,27 @@ def frames_graph(tools):
         dict(cap="look", params=dict(look="Frio suave")),
         dict(cap="contact_sheet", params=dict(columns=3)),
     ]))["graph"]
+
+
+def test_interrupted_replace_preserves_the_previous_saved_flow(world, monkeypatch):
+    graph = frames_graph(world.tools())
+    base = world.env.base
+    args = dict(resolve_media=world.env.resolve_media, tier=world.env.tier)
+    saved = cf_myflows.save(base, world.registry, graph, "Cinco quadros", "Antes", **args)
+    target = cf_myflows.folder(base) / f"{saved['id']}.json"
+    original = target.read_bytes()
+    replace = Path.replace
+
+    def fail_replace(path, destination):
+        if destination == target:
+            raise OSError("Falha simulada ao publicar fluxo")
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="Falha simulada"):
+        cf_myflows.save(base, world.registry, graph, "Cinco quadros", "Depois", **args)
+    assert target.read_bytes() == original
+    assert not list(target.parent.glob("*.part"))
 
 
 def test_saved_flow_becomes_a_recipe_with_slots_and_exposed_fields_and_runs_on_other_media(world):

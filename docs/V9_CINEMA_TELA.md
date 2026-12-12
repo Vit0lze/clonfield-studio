@@ -25,8 +25,31 @@ Os cortes **só** mudam música, efeitos e mix: imagem e voz são as mesmas por 
 | `GET/POST /cinema/projects` | lista / cria (valida todos os cortes) |
 | `GET /cinema/projects/{id}` | projeto + planos com tempos e versões do ativo (URLs assinadas) + pistas por corte |
 | `POST /cinema/projects/{id}/shots/{shot}` `{"version": "v_…"}` | troca a tomada (só versão do mesmo ativo); registra no histórico |
+| `POST /cinema/projects/{id}/shots/{shot}` `{"dissolve_frames": 6, "expected_revision": 3}` | sobrepõe o início deste plano ao fim do anterior. Zero restaura o corte seco. O projeto informa `dissolve_max_frames` para cada junção. |
+| `POST /cinema/projects/{id}/history` `{"action": "undo", "expected_revision": 3}` | desfaz ou refaz uma edição salva. Use `history_actions` para saber quais ações estão disponíveis. |
 | `POST /cinema/projects/{id}/cut` `{"cut": "mar"}` | escolhe o corte |
 | `POST /cinema/projects/{id}/export` `{"cuts": ["mar","musica"]}` | job de CPU; com 2+ cortes grava `<slug>.ab.json` (`picture_identical`: mesma junção e mesmo MD5 do vídeo; `loudness` de cada um e `loudness_spread_lu`) |
+| `POST /cinema/projects/{id}/captions` | substitui a faixa com `{"cues":[{"start":0,"end":2,"text":"Olá"}],"expected_revision":3}`. `{"from_voice":true}` preenche uma faixa vazia a partir das notas da voz. |
+
+Ao trocar a tomada, o Cinema preserva a duração do plano, a velocidade, o recorte e o áudio original ativado. Se a nova versão terminar antes do início escolhido ou se o trecho ficar sem áudio original, o projeto conserva a tomada atual. Em **Opções para a próxima troca**, marque a mudança necessária antes de selecionar a nova versão. A API recebe as mesmas escolhas em `reset_entry` e `mute_original`. A troca e os ajustes ocupam um único passo de desfazer. O cartão indica proporções diferentes e mostra o intervalo coberto quando o áudio original ocupa apenas parte do plano.
+
+O relatório mede o áudio já decodificado do MP4 final. `I` é `null` quando o loudness integrado está indisponível. `status` informa se há silêncio, trecho curto, sinal abaixo do limiar ou uma medição válida. `true_peak` é o pico em dBTP. `peak_over_target` indica se ele ultrapassa o alvo. A diferença A/B é `null` quando algum corte não tem medição integrada.
+
+O controle **Movimento** de um plano pode manter o último quadro, repetir a tomada ou fazer um vai e volta. No vai e volta, a volta começa no penúltimo quadro e termina no segundo. O Cinema mantém a duração escolhida para o plano e congela o último quadro se o ciclo terminar antes. O efeito Boomerang dos Fluxos entrega um ciclo inteiro na taxa de quadros escolhida para a análise da tomada.
+
+As legendas são compartilhadas entre os cortes e saem em SRT e WebVTT, também dentro do pacote editorial. Os tempos preenchidos a partir da voz são estimados pela duração do clipe audível. O texto vem das notas escritas no projeto e pode ser revisado antes da exportação.
+
+O MP4 também leva uma faixa selecionável quando o codificador preserva a legenda. Em sobreposições, a faixa mostra juntas as falas do mesmo intervalo. O Studio usa a faixa do MP4 quando o navegador a oferece e carrega o WebVTT nos demais casos. Se a conversão alterar caracteres ou tempos, o Studio conserva a exportação com SRT e WebVTT e informa isso no player.
+
+Para revisar em outro editor, importe o SRT ou WebVTT revisado pela seção Legendas. A importação substitui a faixa e conserva os tempos e o texto editável. Estilos, regiões e posicionamento do WebVTT são descartados. O player do Cinema oferece as legendas WebVTT da exportação exibida.
+
+Use **Dissolvência** no plano de entrada para misturar seus primeiros quadros com os últimos do plano anterior. A duração total cai pelo número de quadros sobrepostos. O som original das tomadas acompanha a sobreposição. Voz, música, efeitos adicionados nas pistas e legendas continuam em seus tempos absolutos. O editor sinaliza o que fica inteiro, cortado ou fora do filme. O material que sai do intervalo fica guardado e volta a aparecer se o filme for alongado. A régua de áudio mostra a duração que cabe no filme a partir do recorte da fonte. Reordenar ou excluir planos retira as dissolvências das junções desfeitas.
+
+No pacote editorial, `timeline.otio` abre com a imagem conformada e o mix final em WAV. Nos projetos com dissolvências, `timeline-montagem.otio` leva as tomadas antes da transição, o mesmo mix e as dissolvências como elementos editáveis. A curva da dissolvência depende do editor. Para remixar, abra `timeline-remix.otio`, que contém as três trilhas separadas e a montagem editável. Os WAVs das trilhas mantêm os tratamentos de cada fonte. O balanço entre pistas, o ducking e a normalização final estão no arquivo de mix.
+
+**Desfazer** e **Refazer** recuperam as últimas alterações salvas na montagem, no som e nas legendas, mesmo após reabrir o projeto. Cada operação cria uma nova revisão. As exportações continuam ligadas à revisão que foi enviada para render. Uma nova edição encerra a sequência de refazer. O histórico reversível começa na primeira edição salva após esta atualização e guarda até 20 passos por direção, com retenção menor em projetos grandes.
+
+O Studio envia a revisão esperada ao gravar alterações. Se outra sessão já tiver alterado o projeto, o servidor responde com HTTP 409 e a tela atualiza a revisão. A seleção do corte é usada para navegação.
 
 ## Prova pela tela (navegador real, engine local, cache de render vazio no início)
 | Passo | Corte A «O mar toma conta» | Corte B «Música até o fim» |
@@ -76,8 +99,8 @@ Projeto vazio → três ativos (farol no píer, poste, farol no azul) → s03 su
 | Depois de reordenar, «s03» aparecia primeiro sem dizer a posição | corrigido: «Plano 1 · s03» |
 | O histórico escrevia «2.06 s» | corrigido: vírgula |
 | A duração padrão é a da tomada (3,04 s), número estranho de digitar | a decidir: arredondar para 0,1 s ao adicionar |
-| Não há transição, fade nem enquadramento (crop) pela tela | pendente |
-| Não há desfazer; o histórico existe mas não volta | pendente |
+| Não há transição, fade nem enquadramento (crop) pela tela | dissolvência, fades e enquadramento disponíveis |
+| Não há desfazer; o histórico existe mas não volta | desfazer e refazer disponíveis |
 | O seletor de ativos desce quando a régua aparece (primeiro plano) | pendente, pequeno |
 | O Studio chama de «Biblioteca» os modelos; os planos vêm de «Ativos» | nomes a alinhar |
 

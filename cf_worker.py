@@ -18,12 +18,16 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 
 _saved = {}  # argv, cwd, env of the last worker seen alive. Memory only.
 _lock = threading.RLock()
 _owner = {"thread": None, "depth": 0}
+_quarantine = {"url": None, "prompt_id": None}
+_UNKNOWN_PROMPT = "__clonfield_unknown_submission__"
+_unknown_origin = {"identity": None}
 
 
 class WorkerUnavailable(RuntimeError):
@@ -31,6 +35,63 @@ class WorkerUnavailable(RuntimeError):
 
 
 DOWN_HELP = "O worker do ComfyUI não responde e o Studio não sabe como reiniciá-lo (ele não foi visto vivo nesta sessão). Rode a célula do ComfyUI no Colab."
+
+
+def quarantine(url, prompt_id):
+    """Block all new owners while the status of our submitted prompt is uncertain."""
+    _quarantine.update(url=url, prompt_id=prompt_id)
+
+
+def process_identity(url):
+    """Local worker PID plus Linux start time; None when identity cannot be proved."""
+    if urlparse(url).hostname not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    port = port_of(url)
+    if port is None:
+        return None
+    found = find(port)
+    if found is None:
+        return None
+    try:
+        fields = (Path("/proc") / str(found[0]) / "stat").read_text().rsplit(")", 1)[1].split()
+        return (found[0], int(fields[19]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def quarantine_unknown(url, origin):
+    """An unacknowledged POST may still arrive later, even if the queue is empty."""
+    _unknown_origin["identity"] = origin
+    quarantine(url, _UNKNOWN_PROMPT)
+
+
+def _clear_quarantine_if_safe():
+    """Only called under _lock: a valid queue without our prompt proves it is no longer active."""
+    prompt_id, url = _quarantine["prompt_id"], _quarantine["url"]
+    if not prompt_id:
+        return True
+    if prompt_id == _UNKNOWN_PROMPT:
+        origin, current = _unknown_origin["identity"], process_identity(url)
+        if origin is None or current is None or current == origin:
+            return False
+        _quarantine.update(url=None, prompt_id=None)
+        _unknown_origin["identity"] = None
+        return True
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url + "/queue", timeout=5)
+            response.raise_for_status()
+            data = response.json()
+        queues = [data["queue_running"], data["queue_pending"]]
+        if not all(isinstance(queue, list) and all(isinstance(entry, (list, tuple)) and len(entry) > 1 and isinstance(entry[1], str) for entry in queue) for queue in queues):
+            return False
+        if any(entry[1] == prompt_id for queue in queues for entry in queue):
+            return False
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return False
+    _quarantine.update(url=None, prompt_id=None)
+    return True
 
 
 @contextmanager
@@ -43,6 +104,9 @@ def hold(progress=None, poll=2.0):
         while not _lock.acquire(timeout=poll):
             if progress:
                 progress("Aguardando outro job do ComfyUI terminar")
+    if not _owner["depth"] and not _clear_quarantine_if_safe():
+        _lock.release()
+        raise WorkerUnavailable("O estado do prompt anterior é desconhecido. Se o envio não teve resposta, reinicie o processo local do ComfyUI; para worker remoto, restaure a sessão com segurança.")
     _owner["thread"] = threading.get_ident()
     _owner["depth"] += 1
     try:
@@ -56,7 +120,18 @@ def hold(progress=None, poll=2.0):
 
 def busy():
     """True while some caller owns the worker (a job is talking to it or it is being restarted)."""
-    return _owner["thread"] is not None
+    return _owner["thread"] is not None or _quarantine["prompt_id"] is not None
+
+
+@contextmanager
+def reserve_idle():
+    """Keep classic ComfyUI callers out while a local text request runs."""
+    acquired = _lock.acquire(blocking=False)
+    try:
+        yield acquired and _clear_quarantine_if_safe() and not busy()
+    finally:
+        if acquired:
+            _lock.release()
 
 
 def port_of(url):

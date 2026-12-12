@@ -1,13 +1,13 @@
 import { api, store, isFinal, events } from "../api.js";
 import { anchorPopover } from "../popover.js";
 import { lightEditor } from "../lights.js";
-import { boxEditor } from "../boxes.js";
+import { boxEditor } from "../boxes.js?v=4";
 import { openSearch } from "../search.js";
 import { favFirst, starButton, isFav } from "../favs.js";
 import { hideAdult } from "../adult.js";
 import { h, icon, clear, seg, dropdown, actionMenu, appGlyph, reconcile, bareUrl, slider, switchRow, field, toast, illustration, posterEl, artFor, fmtClock, fmtBytes } from "../ui.js";
 
-export const SEND_TO = { image: ["upscale", "look", "frame", "animate", "edit", "relight", "compare"], video: ["clip", "still", "board", "seedvr2"] };
+export const SEND_TO = { image: ["upscale", "look", "frame", "animate", "edit", "relight", "compare", "chroma", "openjutsu"], video: ["clip", "still", "board", "seedvr2", "chroma", "openjutsu"] };
 const NAME_LIMITS = { image: "imagem", video: "vídeo" };
 
 // «Usar em»: the apps that take this kind of media (shared with the Ativos screen).
@@ -19,13 +19,20 @@ export function prefillAsset(target, ref) {
 }
 export const assetRef = (made, kind) => ({ id: made.version.version_id, name: made.asset.title, kind, url: made.url });
 
-export async function appView(id, navigate) {
-  const [apps, models] = await Promise.all([store.loadApps(), (store.models ||= api.get("/models"))]);
+export async function appView(id, navigate, chromaJobId = null, chromaVersionId = null, takeOrdinal = null) {
+  const [apps, models] = await Promise.all([store.loadApps(), store.loadModels()]);
   const app = apps.find(a => a.id === id);
   const root = h("div", { class: "view" });
   if (!app) { root.append(h("div", { class: "empty" }, illustration("error"), h("h3", null, "App não encontrado"), h("a", { class: "btn", href: "#/apps" }, "Ver todos os apps"))); return { el: root }; }
 
-  const prefill = store.takePrefill(app.id);
+  const settingsName = app.id === "openjutsu" ? "openjutsu-settings" : "chroma-settings";
+  const takeSettings = app.id === "create" ? "image-settings" : "wan-settings";
+  const reopenPath = chromaJobId && Number.isInteger(takeOrdinal) && takeOrdinal > 0
+    ? `/jobs/${encodeURIComponent(chromaJobId)}/${takeSettings}/${takeOrdinal}`
+    : chromaJobId ? `/jobs/${encodeURIComponent(chromaJobId)}/${settingsName}`
+    : chromaVersionId ? `/assets/versions/${encodeURIComponent(chromaVersionId)}/${settingsName}` : null;
+  const reopened = reopenPath ? await api.get(reopenPath) : null;
+  const prefill = reopened?.values || store.takePrefill(app.id);
   const values = {};
   for (const f of app.fields) values[f.id] = structuredClone(prefill[f.id] ?? f.default ?? (f.type === "files" || f.type === "loras" || f.type === "lights" || f.type === "boxes" ? [] : ""));
   const cleanups = [];
@@ -42,35 +49,52 @@ export async function appView(id, navigate) {
   let setPick = null, setNote = null;
   let markManualHook = () => {};
   const markManual = () => { if (values.set && values.set !== "Manual") { values.set = "Manual"; setPick?.set("Manual"); markManualHook(); } };
-  let follower = null, tick = null, current = null;
+  let follower = null, tick = null, current = null, stopVideoReview = null;
   // Reframes live per job: kept in memory while the page is open and in localStorage so they survive a reload.
   const reframes = new Map(), hydrated = new Set(), coverSaved = new Set();
-  const REFRAME_KEY = id => `cf-reframe-${id}`;
-  const stateFor = (job, source = null) => {
-    let s = reframes.get(job.id);
-    if (!s) { s = { source, reframed: null, resultJobId: null, ratio: null, fit: "Preencher", focus: { x: 0.5, y: 0.5 } }; reframes.set(job.id, s); }
+  let lightboxRequest = 0, closeLightbox = null;
+  cleanups.push(() => { lightboxRequest++; closeLightbox?.(); });
+  const resultKey = (job, result) => `${job.id}:${result?.path || "source"}`;
+  const REFRAME_KEY = (job, result) => store.storageKey(`reframe-${job.id}-${encodeURIComponent(result.path)}`);
+  const stateFor = (job, result, source = null) => {
+    const key = resultKey(job, result);
+    let s = reframes.get(key);
+    if (!s) { s = { source, reframed: null, resultJobId: null, ratio: null, fit: "Preencher", focus: { x: 0.5, y: 0.5 }, revision: 0 }; reframes.set(key, s); }
     if (source && !s.source) s.source = source;
     return s;
   };
-  const persist = (job, s) => {
+  const persist = (job, result, s) => {
+    const key = REFRAME_KEY(job, result);
+    if (!key) return;
     try {
-      if (!s.reframed) localStorage.removeItem(REFRAME_KEY(job.id));
-      else localStorage.setItem(REFRAME_KEY(job.id), JSON.stringify({ resultJobId: s.resultJobId, sourceId: s.source?.id || null, ratio: s.ratio, fit: s.fit, focus: s.focus }));
+      if ((job.results || []).filter(r => r.kind === "image" || r.kind === "video").length === 1) localStorage.removeItem(store.storageKey(`reframe-${job.id}`));
+      if (!s.reframed) localStorage.removeItem(key);
+      else localStorage.setItem(key, JSON.stringify({ resultJobId: s.resultJobId, sourceId: s.source?.id || null, ratio: s.ratio, fit: s.fit, focus: s.focus }));
     } catch { /* storage unavailable: the reframe still works for this visit */ }
   };
-  async function hydrate(job) {
-    if (hydrated.has(job.id)) return;
-    hydrated.add(job.id);
+  async function hydrate(job, result) {
+    const key = REFRAME_KEY(job, result), identity = resultKey(job, result);
+    if (!key || hydrated.has(identity)) return;
+    hydrated.add(identity);
     let record = null;
-    try { record = JSON.parse(localStorage.getItem(REFRAME_KEY(job.id)) || "null"); } catch { /* ignore */ }
-    if (!record?.resultJobId) return;
     try {
-      const [done, source] = await Promise.all([api.get(`/jobs/${record.resultJobId}`), record.sourceId ? api.get(`/uploads/${record.sourceId}`).catch(() => null) : null]);
+      record = JSON.parse(localStorage.getItem(key) || "null");
+      // Old records did not identify an output, so only single-output jobs can be restored safely.
+      if (!record && (job.results || []).filter(r => r.kind === "image" || r.kind === "video").length === 1)
+        record = JSON.parse(localStorage.getItem(store.storageKey(`reframe-${job.id}`)) || "null");
+    } catch { /* ignore */ }
+    if (!record?.resultJobId) return;
+    const state = stateFor(job, result), revision = state.revision;
+    try {
+      const [done, source] = await Promise.all([api.get(`/jobs/${record.resultJobId}`), record.sourceId ? api.get(`/uploads/${record.sourceId}`).catch(error => {
+        if (error.status === 404) return null;
+        throw error;
+      }) : null]);
       const out = (done.results || []).find(r => r.kind === "image");
-      if (!out) return;
-      Object.assign(stateFor(job, source), { reframed: out, resultJobId: record.resultJobId, ratio: record.ratio, fit: record.fit || "Preencher", focus: record.focus || { x: 0.5, y: 0.5 } });
+      if (!out || state.revision !== revision) return;
+      Object.assign(stateFor(job, result, source), { reframed: out, resultJobId: record.resultJobId, ratio: record.ratio, fit: record.fit || "Preencher", focus: record.focus || { x: 0.5, y: 0.5 } });
       if (current?.id === job.id) finished(job);
-    } catch { /* the original result stays on stage */ }
+    } catch (error) { if (error.status !== 404) hydrated.delete(identity); }
   }
 
   const stage = h("section", { class: "stage", "aria-live": "polite" });
@@ -83,6 +107,47 @@ export async function appView(id, navigate) {
   // ---------- controls ----------
   function control(f) {
     if (f.type === "hidden") return null;
+    if (app.id === "chroma" && f.id === "key_color") {
+      const color = h("input", { type: "color", value: values[f.id], "aria-label": f.label,
+        oninput: event => { values[f.id] = event.currentTarget.value; } });
+      const preview = h("video", { class: "chroma-sample-frame", muted: true, playsinline: true,
+        preload: "auto", crossorigin: "anonymous", "aria-label": "Primeiro quadro para amostrar a cor do fundo" });
+      const status = h("p", { class: "hint", role: "status" });
+      const supported = h("details", { class: "chroma-sampler" }, h("summary", null, "Amostrar cor da tomada"), preview, status);
+      let shown;
+      function syncSample() {
+        const url = supported.open && values.video?.[0]?.url ? api.url(values.video[0].url) : null;
+        if (shown === url) return;
+        shown = url;
+        preview.hidden = !url;
+        status.textContent = url ? "Clique no fundo do quadro para selecionar sua cor." : "Adicione uma tomada para amostrar a cor.";
+        if (url) preview.src = url;
+        else { preview.removeAttribute("src"); preview.load(); }
+      }
+      supported.addEventListener("toggle", syncSample);
+      preview.addEventListener("error", () => {
+        if (shown) status.textContent = "Não consegui exibir esse vídeo. Escolha a cor pelo seletor.";
+      });
+      preview.addEventListener("click", event => {
+        if (preview.readyState < 2) return;
+        const rect = preview.getBoundingClientRect();
+        const x = Math.min(preview.videoWidth - 1, Math.max(0, Math.floor((event.clientX - rect.left) * preview.videoWidth / rect.width)));
+        const y = Math.min(preview.videoHeight - 1, Math.max(0, Math.floor((event.clientY - rect.top) * preview.videoHeight / rect.height)));
+        const ctx = h("canvas", { width: 1, height: 1 }).getContext("2d");
+        try {
+          ctx.drawImage(preview, x, y, 1, 1, 0, 0, 1, 1);
+          const rgb = ctx.getImageData(0, 0, 1, 1).data;
+          const sampled = "#" + [...rgb.slice(0, 3)].map(c => c.toString(16).padStart(2, "0")).join("");
+          color.value = values[f.id] = sampled;
+          status.textContent = `Cor amostrada ${sampled}.`;
+        } catch {
+          status.textContent = "Não consegui ler a cor deste vídeo. Use o seletor de cor.";
+        }
+      });
+      refresh.push(syncSample);
+      cleanups.push(() => { preview.removeAttribute("src"); preview.load(); });
+      return field(f.label, h("div", null, color, supported), f.help);
+    }
     if (f.type === "textarea" || f.type === "text") {
       const input = h(f.type === "textarea" ? "textarea" : "input", { class: "input", rows: f.rows, value: values[f.id], placeholder: f.placeholder || "",
         oninput: () => { values[f.id] = input.value; rerun(); },
@@ -137,10 +202,45 @@ export async function appView(id, navigate) {
       return field(f.label, editor.el);
     }
     if (f.type === "boxes") {
-      const first = () => { const u = (values.source || values.image || values.refs || [])[0]; return u && !u.pending && u.kind === "image" ? api.url(u.url) : ""; };
-      const editor = boxEditor({ boxes: values[f.id], max: f.max, getImage: first, detail: Boolean(f.detail), onChange: () => rerun() });
-      refresh.push(editor.sync);
-      return field(f.label, editor.el);
+      const fromVideo = app.id === "chroma" && f.id === "exclusion_boxes";
+      const first = () => {
+        const item = (fromVideo ? values.video : values.source || values.image || values.refs)?.[0];
+        return item && !item.pending && item.kind === (fromVideo ? "video" : "image") ? api.url(item.url) : "";
+      };
+      let tracking = null, detached = false;
+      const trackBox = fromVideo ? async (box, start, maxKeyframes) => {
+        const file = values.video?.[0];
+        if (!file?.id || file.pending) throw new Error("Aguarde o envio da tomada.");
+        const job = await api.post("/chroma/track", { video: file.id, box, start, max_keyframes: maxKeyframes });
+        tracking = job.id;
+        try {
+          let state = job;
+          while (!isFinal(state.status) && !detached) {
+            await new Promise(resolve => setTimeout(resolve, 600));
+            if (!detached) state = await api.get(`/jobs/${job.id}`);
+          }
+          if (detached) throw new Error("A revisão da caixa foi fechada.");
+          if (state.status !== "concluído" || !state.tracking) throw new Error(state.message || "Não consegui acompanhar esta caixa.");
+          return state.tracking;
+        } finally {
+          if (detached) api.post(`/jobs/${job.id}/cancel`).catch(() => {});
+          tracking = null;
+        }
+      } : undefined;
+      if (trackBox) cleanups.push(() => {
+        detached = true;
+        if (tracking) api.post(`/jobs/${tracking}/cancel`).catch(() => {});
+      });
+      const editor = boxEditor({ boxes: values[f.id], max: f.max, getImage: first, video: fromVideo,
+        keyframes: fromVideo, trackBox, detail: Boolean(f.detail), onChange: () => rerun() });
+      let prior = first();
+      refresh.push(() => {
+        const next = first();
+        if (fromVideo && prior && next !== prior) editor.reset();
+        prior = next;
+        editor.sync();
+      });
+      return field(f.label, editor.el, f.help);
     }
     return null;
   }
@@ -365,8 +465,15 @@ export async function appView(id, navigate) {
 
   function dropzone(f) {
     const list = values[f.id];
+    const temporary = new Set();
+    const release = item => {
+      if (item && temporary.delete(item.url)) URL.revokeObjectURL(item.url);
+    };
+    const removeAt = index => { if (index >= 0) { const [removed] = list.splice(index, 1); release(removed); } };
+    cleanups.push(() => { for (const url of temporary) URL.revokeObjectURL(url); temporary.clear(); });
     const thumbs = h("div", { class: "thumbs" });
-    const input = h("input", { type: "file", class: "sr", multiple: f.max > 1, accept: f.accept === "image" ? "image/*" : f.accept === "video" ? "video/*" : f.accept.includes(".") ? f.accept : "image/*,video/*,audio/*",
+    const accept = f.accept.split(",").map(type => /^(image|video|audio)$/.test(type) ? `${type}/*` : type).join(",");
+    const input = h("input", { type: "file", class: "sr", "data-upload-field": f.id, multiple: f.max > 1, accept,
       onchange: () => add([...input.files]) });
     const setDrives = () => f.id === "refs" && setField && values.set !== "Manual";  // the Conjunto will switch to a model that takes references
     const max = () => f.id === "refs" ? (setDrives() && currentModel()?.refs === 0 ? f.max : Math.min(f.max, currentModel()?.refs ?? f.max)) : f.max;
@@ -388,29 +495,33 @@ export async function appView(id, navigate) {
         u.kind === "image" ? h("img", { src: api.url(u.url), alt: u.name }) : u.kind === "video" ? h("video", { src: api.url(u.url), muted: true, preload: "metadata" }) : u.name,
         f.max > 1 ? h("span", { class: "tag" }, i + 1) : null,
         u.pending ? h("i", { class: "bar", style: { transform: `scaleX(${u.progress || 0.05})` } }) : null,
-        h("button", { type: "button", "aria-label": `Remover ${u.name}`, onclick: () => { list.splice(i, 1); paint(); rerun(); } }, icon("x", "sm")))));
+        h("button", { type: "button", "aria-label": `Remover ${u.name}`, onclick: () => { removeAt(i); paint(); rerun(); } }, icon("x", "sm")))));
       label();
     };
     async function add(files) {
       const limit = max();
       for (const file of files) {
         if (list.length >= limit && limit > 1) { toast(`Máximo de ${limit} arquivo(s) neste modelo.`, "err"); break; }
-        if (limit === 1 && list.length) list.length = 0;
+        if (limit === 1 && list.length) while (list.length) removeAt(0);
         const placeholder = { name: file.name, kind: file.type.startsWith("image") ? "image" : file.type.startsWith("video") ? "video" : "file", url: URL.createObjectURL(file), pending: true, progress: 0 };
-        const ref = list.push(placeholder) - 1;
-        paint();
+        temporary.add(placeholder.url);
+        list.push(placeholder);
+        paint(); rerun();
         try {
           const done = await api.upload(file, p => { placeholder.progress = p; paint(); });
-          list[list.indexOf(placeholder)] = done;
+          const index = list.indexOf(placeholder);
+          if (index >= 0) list[index] = done;
+          release(placeholder);
         } catch (error) {
-          list.splice(list.indexOf(placeholder), 1);
+          removeAt(list.indexOf(placeholder));
+          release(placeholder);
           toast(error.message, "err");
         }
         paint(); rerun();
       }
       input.value = "";
     }
-    modelListeners.push(() => { while (f.id === "refs" && list.length > max() && max() > 0) list.pop(); paint(); });
+    modelListeners.push(() => { while (f.id === "refs" && list.length > max() && max() > 0) removeAt(list.length - 1); paint(); });
     paint();
     return field(f.label, h("div", null, input, zone, thumbs), f.help);
   }
@@ -426,12 +537,14 @@ export async function appView(id, navigate) {
     return ["Não foi dessa vez", message || "Sem detalhes."];
   }
   function idle() {
+    stopVideoReview?.();
     clear(stage).append(h("div", { class: "idle" }, illustration("idle"), h("h3", null, app.title),
       h("p", { class: "muted" }, app.note || (setField ? "Descreva abaixo e toque em Gerar. O resultado aparece aqui, e você pode enviá-lo para outro app." : "Ajuste à esquerda e gere. O resultado aparece aqui, e você pode enviá-lo para outro app.")),
       app.blocked ? h("p", { class: "advice" }, icon("alert", "sm"), app.blocked_reason) : null,
       app.slow ? h("p", { class: "advice" }, icon("alert", "sm"), app.slow_reason) : null));
   }
   function running(job) {
+    stopVideoReview?.();
     const started = Date.now() - Math.max(0, (job.started ? Date.now() / 1000 - job.started : 0)) * 1000;
     const clock = h("div", { class: "timecode" }, "00:00");
     const line = h("p", { class: "stage-line" }, job.desc);
@@ -452,6 +565,7 @@ export async function appView(id, navigate) {
     tick = setInterval(() => { clock.textContent = fmtClock((Date.now() - started) / 1000); }, 500);
   }
   function finished(job) {
+    stopVideoReview?.();
     clearInterval(tick);
     stage._update = null;
     if (job.status !== "concluído") {
@@ -464,35 +578,254 @@ export async function appView(id, navigate) {
       return;
     }
     const results = job.results || [];
-    if (!reframes.get(job.id)?.reframed) hydrate(job);
-    const reframedNow = reframes.get(job.id)?.reframed;
-    const media = results.filter(r => r.kind === "image" || r.kind === "video").map((r, i) => (i === 0 && reframedNow ? { ...reframedNow, original: r } : r));
+    const media = results.filter(r => r.kind === "image" || r.kind === "video").map(r => {
+      const state = stateFor(job, r);
+      if (!state.reframed) hydrate(job, r);
+      return state.reframed ? { ...state.reframed, original: r } : r;
+    });
+    const matteVideo = app.id === "chroma" ? media.find(r => r.kind === "video" && r.name.startsWith("chroma-mascara-video-")) : null;
+    const visibleMedia = app.id === "chroma" ? media.filter(r => r !== matteVideo) : media;
+    const first = app.id === "chroma" ? visibleMedia.find(r => r.kind === "video") : media[0];
+    const openjutsu = app.id === "openjutsu";
+    const review = first?.kind === "video" && ((app.id === "chroma" && job.source_video_id) || (openjutsu && job.openjutsu_review))
+      ? videoReview(job, first, matteVideo, openjutsu) : null;
+    const matte = review && app.id === "chroma" ? media.find(r => r.kind === "image") : null;
     const grid = h("div", { class: `grid${media.length === 1 ? " one" : ""}` });
-    media.forEach((r, i) => grid.append(h("button", { class: "shot", type: "button", style: { "--i": i }, "aria-label": `Abrir ${r.name}`, onclick: () => lightbox(r.original || r, job) },
+    if (!review) visibleMedia.forEach((r, i) => grid.append(h("button", { class: "shot", type: "button", style: { "--i": i }, "aria-label": `Abrir ${r.name}`, onclick: () => lightbox(r.original || r, job) },
       r.kind === "image" ? h("img", { src: api.url(r.url), alt: job.title }) : h("video", { src: api.url(r.url), muted: true, loop: true, autoplay: true, playsinline: true }))));
-    const first = media[0];
+    const takeDetails = (job.video_takes || []).flatMap((take, index) => {
+      if (!results.some(result => result.kind === "video" && result.path === take.path)) return [];
+      const planned = take.planned || {}, actual = take.actual || {};
+      const sec = value => `${value.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} s`;
+      const expected = Number.isFinite(planned.seconds) ? `Previsto ${sec(planned.seconds)} · ${planned.frames} quadros a ${planned.fps} fps` : "";
+      const measured = Number.isFinite(actual.seconds) ? `Medido ${sec(actual.seconds)} · ${actual.frames} quadros a ${actual.fps} fps` : "";
+      const warning = take.status === "mismatch" ? "O arquivo entregue tem medidas diferentes do grafo." :
+        take.status === "unverified" ? (take.detail || "Não foi possível conferir as medidas do arquivo.") : "";
+      const review = take.anchor_review;
+      const loop = take.loop_review;
+      const anchorLabel = frame => frame.role === "end" ? "Final" : "Início";
+      const anchorRows = (review?.frames || []).map(frame => {
+        if (frame.detail) return h("li", null, `${anchorLabel(frame)} · ${frame.detail}`);
+        const error = frame.rgb_error.toLocaleString("pt-BR", { style: "percent", maximumFractionDigits: 2 });
+        return h("li", null, `${anchorLabel(frame)} · quadro ${frame.frame} · diferença RGB média de ${error}`);
+      });
+      return [h("div", { class: "flow-result", "data-video-take": index + 1 },
+        h("b", null, `Tomada ${index + 1}`),
+        h("p", { class: "muted" }, [`Seed ${take.seed ?? "indisponível"}`, expected, measured].filter(Boolean).join(" · ")),
+        warning ? h("p", { class: "hint" }, warning) : null,
+        loop ? h("p", { class: "hint" }, `Emenda do loop · ${loop.verdict} · ${loop.label}`) : null,
+        review ? h("details", { class: "wan-anchor-review" }, h("summary", null, "Comparar com os quadros de referência"),
+          review.detail ? h("p", { class: "hint" }, review.detail) : null,
+          review.preview_url ? h("figure", null, h("img", { src: api.url(review.preview_url), loading: "lazy",
+            alt: `Referência à esquerda e quadro entregue à direita. De cima para baixo: ${review.frames.filter(frame => !frame.detail).map(anchorLabel).join(", ")}.` }),
+            h("figcaption", null, "Referência enquadrada à esquerda · vídeo entregue à direita")) : null,
+          anchorRows.length ? h("ul", null, anchorRows) : null,
+          review.preview_url ? h("p", { class: "hint" }, "Quanto menor a diferença RGB, mais próximos estão os pixels. Use a prévia para avaliar composição, identidade e cor.") : null) : null,
+        h("a", { class: "btn sm", href: `#/apps/${app.id}/edit/${encodeURIComponent(job.id)}/${index + 1}` }, "Reabrir esta tomada"))];
+    });
+    const imageTakeDetails = (job.image_takes || []).flatMap((take, index) => {
+      if (!results.some(result => result.kind === "image" && result.path === take.path)) return [];
+      const retry = take.refinement?.seed;
+      const seeds = Number.isFinite(retry) && retry !== take.seed
+        ? `Seed inicial ${take.seed} · seed selecionada pelo refino ${retry}` : `Seed ${take.seed}`;
+      return [h("div", { class: "flow-result", "data-image-take": index + 1 },
+        h("b", null, `Imagem ${index + 1}`),
+        h("p", { class: "muted" }, seeds),
+        h("a", { class: "btn sm", href: `#/apps/create/edit/${encodeURIComponent(job.id)}/${index + 1}` }, "Reabrir esta variação"))];
+    });
     const sounds = results.filter(r => r.kind === "audio");
     const files = results.filter(r => r.kind === "file" && !/\.(json|txt)$/i.test(r.name));
     const downloadable = first || sounds[0] || files[0];
-    clear(stage).append(h("div", { class: "results" }, media.length ? grid : null,
+    const takeActions = h("div", { class: "actions" });
+    const takeFeedback = h("p", { class: "hint", role: "status" }, "O resultado contém apenas o trecho selecionado e começa em 0; o Cinema não desloca a montagem automaticamente.");
+    if (openjutsu && first?.kind === "video") {
+      const saveTake = h("button", { class: "btn sm", type: "button", onclick: async () => {
+        saveTake.disabled = true;
+        try {
+          const made = await api.post(`/jobs/${encodeURIComponent(job.id)}/publish-openjutsu`);
+          takeFeedback.textContent = `Tomada v${made.version.number} salva em «${made.asset.title}». O trecho começa em 0 no arquivo.`;
+          clear(takeActions).append(h("a", { class: "btn sm", href: `#/assets/${made.asset.asset_id}` }, "Ver tomadas"),
+            h("a", { class: "btn sm", href: "#/cinema" }, "Abrir Cinema"));
+        } catch (error) { takeFeedback.textContent = error.message || "Não consegui salvar a tomada."; saveTake.disabled = false; }
+      } }, "Salvar como nova tomada");
+      takeActions.append(saveTake);
+    }
+    clear(stage).append(h("div", { class: "results" }, review || (media.length ? grid : null),
+      takeDetails,
+      imageTakeDetails,
+      openjutsu && first?.kind === "video" ? h("section", null, takeFeedback, takeActions) : null,
+      matte ? h("details", { open: true }, h("summary", null, "Máscara do primeiro quadro"),
+        h("figure", { class: "chroma-matte" }, h("img", { src: api.url(matte.url), alt: "Branco indica a área retida. Preto indica o cenário substituído." }),
+          h("figcaption", null, h("a", { href: api.url(matte.url), download: matte.name }, "Baixar máscara")))) : null,
       sounds.length ? h("div", { class: "audio-list" }, sounds.map(r => h("figure", { class: "audio-card" }, h("audio", { controls: true, preload: "metadata", src: api.url(r.url) }),
         h("figcaption", null, r.name, " · ", h("a", { href: api.url(r.url), download: r.name }, "Baixar"))))) : null,
       files.length ? h("div", { class: "audio-list" }, files.map(r => h("figure", { class: "audio-card" }, h("figcaption", null, icon("cube", "sm"), " ", r.name, " · ", fmtBytes(r.size), " · ",
         h("a", { href: api.url(r.url), download: r.name }, "Baixar"))))) : null,
       job.message ? h("p", { class: "hint" }, job.message) : null,
-      h("div", { class: "actions" }, first ? sendMenu(first) : null, app.id === "storyboard" ? shotsMenu(results) : null,
+      h("div", { class: "actions" }, first && (!review || openjutsu) ? sendMenu(first, first.original ? stateFor(job, first.original).resultJobId : job.id) : null,
+        app.id === "storyboard" ? shotsMenu(results, job.id) : null,
         downloadable ? h("a", { class: "btn sm", href: api.url(downloadable.url), download: downloadable.name }, icon("download", "sm"), "Baixar") : null,
-        h("button", { class: "btn sm primary", type: "button", onclick: () => run() }, icon("refresh", "sm"), "Gerar de novo"))));
+        ["chroma", "openjutsu"].includes(app.id) && job.id !== chromaJobId
+          ? h("a", { class: "btn sm primary", href: `#/apps/${app.id}/edit/${job.id}` }, app.id === "chroma" ? "Editar ajustes desta composição" : "Reabrir ajustes desta troca")
+          : h("button", { class: "btn sm primary", type: "button", onclick: () => run() }, icon("refresh", "sm"), "Gerar de novo"))));
+  }
+  function videoReview(job, result, matteResult, openjutsu) {
+    const title = openjutsu ? "Troca de personagem" : "Composição";
+    let offset = job.source_video_offset || 0, requested = null, sourceAudio = true, disposed = false;
+    let frameCallback = null, peerFailure = false, peerWaiting = false, sourceReady = false;
+    const original = h("video", { muted: true, playsinline: true, preload: "metadata", hidden: true, "aria-label": "Tomada original" });
+    const composite = h("video", { src: api.url(result.url), controls: true, playsinline: true, preload: "metadata", "aria-label": title });
+    const matte = matteResult ? h("video", { src: api.url(matteResult.url), muted: true, playsinline: true, preload: "metadata", "aria-label": "Máscara animada" }) : null;
+    const matteFigure = matte ? h("figure", { class: "chroma-animated-matte", hidden: true }, h("figcaption", null, "Máscara animada · branco preservado, preto substituído"), matte) : null;
+    const matteToggle = matte ? h("input", { type: "checkbox", onchange: e => {
+      matteFigure.hidden = !e.currentTarget.checked;
+      if (e.currentTarget.checked) { sync(true); if (!composite.paused) playPeer(matte); }
+      else matte.pause();
+    } }) : null;
+    const feedback = h("p", { class: "hint", role: "status" });
+    const transportStatus = h("p", { class: "hint", role: "status" });
+    const context = h("p", { class: "hint" }, openjutsu ? "Localizando o trecho da atuação original…" : "");
+    const seek = h("input", { type: "range", min: 0, max: 0, step: 0.01, value: 0, disabled: true, "aria-label": "Posição nas duas tomadas" });
+    const time = h("output", null, "0,00 s");
+    const listen = h("select", { "aria-label": "Faixa ouvida na comparação", onchange: () => {
+      original.muted = listen.value !== "original";
+      composite.muted = listen.value !== "composite";
+      sync(true);
+    } }, h("option", { value: "composite" }, openjutsu ? "Ouvir resultado" : "Ouvir composição"), h("option", { value: "original" }, "Ouvir original"),
+    h("option", { value: "mute" }, "Mudo"));
+    const originalOption = listen.querySelector('option[value="original"]');
+    originalOption.disabled = true;
+    const pair = h("div", { class: "chroma-pair" }, h("figure", { class: "chroma-original" }, h("figcaption", null, "Original"), original),
+      h("figure", { class: "chroma-composite" }, h("figcaption", null, title), composite));
+    const divider = h("input", { type: "range", min: 0, max: 100, value: 50, "aria-label": "Divisor: original à esquerda, resultado à direita", hidden: true,
+      oninput: () => pair.style.setProperty("--divider", `${divider.value}%`) });
+    const mode = h("select", { "aria-label": "Modo de comparação", onchange: () => {
+      const curtain = mode.value === "curtain";
+      pair.classList.toggle("curtain", curtain);
+      divider.hidden = !curtain;
+      sync(true);
+    } }, h("option", { value: "side" }, "Lado a lado"), h("option", { value: "curtain", disabled: true }, "Cortina"));
+    const curtainOption = mode.querySelector('option[value="curtain"]');
+    const commonEnd = () => Math.max(0, Math.min(composite.duration || 0, sourceReady ? requested ?? Infinity : Infinity,
+      sourceReady && Number.isFinite(original.duration) ? original.duration - offset : Infinity));
+    const setSide = () => { mode.value = "side"; pair.classList.remove("curtain"); divider.hidden = true; };
+    const useResultAudio = () => { listen.value = "composite"; original.muted = true; composite.muted = false; };
+    const matchingGeometry = () => {
+      if (!original.videoWidth || !original.videoHeight || !composite.videoWidth || !composite.videoHeight) return false;
+      return Math.abs((original.videoWidth / original.videoHeight) / (composite.videoWidth / composite.videoHeight) - 1) < .025;
+    };
+    function playPeer(media) {
+      if (media === original && (!sourceReady || original.hidden)) return;
+      media.play().catch(() => {
+        if (disposed || composite.paused) return;
+        peerFailure = true;
+        sync();
+      });
+    }
+    const sync = (force = false) => {
+      if (disposed) return;
+      const limit = commonEnd();
+      const position = composite.currentTime;
+      seek.max = limit;
+      seek.disabled = !Number.isFinite(limit) || limit <= 0;
+      seek.value = Math.min(limit, position);
+      time.textContent = `${composite.currentTime.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} s`;
+      const within = sourceReady && limit > 0 && position <= limit + .001;
+      const returning = original.hidden && within;
+      original.hidden = !within;
+      originalOption.disabled = !within || !sourceAudio;
+      curtainOption.disabled = !within || !matchingGeometry();
+      if (curtainOption.disabled && mode.value === "curtain") setSide();
+      if (!within) {
+        if (!original.paused) original.pause();
+        if (listen.value === "original") useResultAudio();
+      } else {
+        const desired = Math.min(limit, position) + offset;
+        const lastInstant = Number.isFinite(original.duration) ? Math.max(0, original.duration - .001) : desired;
+        if (original.readyState && (force || !original.seeking) && Math.abs(original.currentTime - desired) > (force ? .001 : .045)) {
+          original.currentTime = Math.min(desired, lastInstant);
+        }
+        if (returning && !composite.paused) playPeer(original);
+      }
+      const status = sourceReady && !within ? "O resultado está fora do trecho comparável." :
+        peerFailure ? "Uma prévia não conseguiu reproduzir junto. Pause e tente novamente." :
+        peerWaiting && !composite.paused ? "Aguardando o carregamento da tomada original." : "";
+      if (transportStatus.textContent !== status) transportStatus.textContent = status;
+      if (matte && !matteFigure.hidden && matte.readyState && (force || !matte.seeking) && Math.abs(matte.currentTime - position) > (force ? .001 : .045)) {
+        matte.currentTime = Number.isFinite(matte.duration) ? Math.min(composite.currentTime, matte.duration) : composite.currentTime;
+      }
+    };
+    seek.addEventListener("input", () => { composite.currentTime = Number(seek.value); sync(true); });
+    composite.addEventListener("loadedmetadata", () => sync(true));
+    composite.addEventListener("timeupdate", () => sync());
+    composite.addEventListener("seeking", () => sync(true));
+    const stopFrames = () => { if (frameCallback !== null) composite.cancelVideoFrameCallback?.(frameCallback); frameCallback = null; };
+    const followFrames = () => {
+      frameCallback = null;
+      if (disposed || composite.paused || composite.ended) return;
+      sync();
+      frameCallback = composite.requestVideoFrameCallback?.(followFrames) ?? null;
+    };
+    const pausePeers = () => { stopFrames(); original.pause(); matte?.pause(); sync(true); };
+    composite.addEventListener("playing", () => {
+      peerFailure = false; sync(true); playPeer(original);
+      if (matte && !matteFigure.hidden) playPeer(matte);
+      stopFrames(); followFrames();
+    });
+    for (const event of ["pause", "ended", "waiting"]) composite.addEventListener(event, pausePeers);
+    composite.addEventListener("ratechange", () => { original.playbackRate = composite.playbackRate; if (matte) matte.playbackRate = composite.playbackRate; });
+    matte?.addEventListener("loadedmetadata", () => { sync(true); if (!composite.paused && !matteFigure.hidden) playPeer(matte); });
+    matte?.addEventListener("error", () => { matteFigure.hidden = true; matteToggle.checked = false; matteToggle.disabled = true; feedback.textContent = "Não consegui abrir a máscara animada; a composição continua disponível."; });
+    original.addEventListener("loadedmetadata", () => { sourceReady = true; sync(true); if (!composite.paused) playPeer(original); });
+    original.addEventListener("waiting", () => { peerWaiting = true; sync(); });
+    original.addEventListener("playing", () => { peerWaiting = false; sync(); });
+    const originalUnavailable = () => {
+      if (disposed) return;
+      sourceReady = false; sync();
+      context.textContent = "A tomada original não está disponível para comparação. Você ainda pode assistir ao resultado.";
+    };
+    original.addEventListener("error", originalUnavailable);
+    const endpoint = openjutsu ? `/jobs/${encodeURIComponent(job.id)}/openjutsu-review` : `/uploads/${encodeURIComponent(job.source_video_id)}`;
+    api.get(endpoint).then(data => {
+      if (disposed) return;
+      if (openjutsu) {
+        offset = data.offset; requested = data.duration; sourceAudio = data.has_audio;
+        context.textContent = `Trecho pedido na origem: de ${data.start.toLocaleString("pt-BR")} a ${(data.start + data.requested_duration).toLocaleString("pt-BR")} s. A geração pode mudar a cadência dos quadros.`;
+      }
+      original.src = api.url(openjutsu ? data.source.url : data.url);
+    }).catch(originalUnavailable);
+    stopVideoReview = () => {
+      disposed = true; stopFrames();
+      composite.pause(); original.pause(); matte?.pause();
+      stopVideoReview = null;
+    };
+
+    const actions = h("div", { class: "actions" });
+    const save = h("button", { class: "btn primary", type: "button", onclick: async () => {
+      save.disabled = true;
+      try {
+        const made = await api.post(`/jobs/${job.id}/publish-chroma`);
+        feedback.textContent = `Tomada v${made.version.number} salva em «${made.asset.title}».`;
+        clear(actions).append(h("a", { class: "btn", href: `#/assets/${made.asset.asset_id}` }, "Ver tomadas"),
+          h("a", { class: "btn primary", href: "#/cinema" }, "Abrir Cinema"));
+      } catch (error) { feedback.textContent = error.message; save.disabled = false; }
+    } }, icon("check", "sm"), "Aprovar e salvar tomada");
+    if (!openjutsu) actions.append(save);
+    return h("section", { class: "chroma-review", "aria-label": openjutsu ? "Comparar troca de personagem" : "Comparar composição" },
+      h("div", { class: "row" }, mode), pair, divider,
+      h("div", { class: "chroma-transport" }, seek, time), h("div", { class: "row" }, listen),
+      context, transportStatus, matte ? h("label", { class: "chroma-matte-toggle" }, matteToggle, "Mostrar máscara animada") : null,
+      matteFigure, openjutsu ? null : actions, feedback);
   }
   const GROUP_ICON = { Imagem: "image", Vídeo: "video", Identidade: "user", Melhorar: "sparkle", Avançado: "sliders" };
-  function sendMenu(result) {
+  function sendMenu(result, jobId) {
     const targets = sendTargets(result.kind, app.id);
     if (!targets.length) return null;
     return actionMenu({ label: "Usar em", iconName: "external",
-      items: targets.map(t => ({ label: t.title, hint: t.tagline, app: t.id, onclick: () => sendTo(t, result) })) });
+      items: targets.map(t => ({ label: t.title, hint: t.tagline, app: t.id, onclick: () => sendTo(t, result, jobId) })) });
   }
   // The shots of a storyboard (every image except the numbered sheet) become the "Planos, na ordem" field of a recipe.
-  function shotsMenu(results) {
+  function shotsMenu(results, jobId) {
     const shots = results.filter(r => r.kind === "image" && !/^storyboard-/.test(r.name));
     if (shots.length < 2) return null;
     const holder = h("span", { class: "shots-menu" });
@@ -500,29 +833,50 @@ export async function appView(id, navigate) {
       const targets = recipes.filter(r => r.inputs.some(i => i.kind === "images" && (i.min || 1) <= shots.length && shots.length <= (i.max || 16)));
       if (!targets.length) return;
       holder.append(actionMenu({ label: "Planos em receita", iconName: "layers",
-        items: targets.map(t => ({ label: t.title, hint: t.tagline, app: t.id, onclick: () => sendShots(t, shots) })) }));
+        items: targets.map(t => ({ label: t.title, hint: t.tagline, app: t.id, onclick: () => sendShots(t, shots, jobId) })) }));
     }).catch(() => {});
     return holder;
   }
-  async function sendShots(recipe, shots) {
+  async function sendShots(recipe, shots, jobId) {
     try {
       const refs = [];
-      for (const shot of shots) refs.push(assetRef(await api.post("/assets", { from: { result: shot.path } }), "image"));
+      for (const shot of shots) refs.push(assetRef(await api.post("/assets", { from: { result: shot.path }, job_id: jobId }), "image"));
       const slot = recipe.inputs.find(i => i.kind === "images");
       store.prefill({ app: `flow:${recipe.id}`, values: { [slot.id]: refs.map(u => ({ id: u.id, name: u.name })) } });
       navigate(`#/flows/${recipe.id}`);
     } catch (error) { toast(error.message, "err"); }
   }
-  async function sendTo(target, result) {
+  async function sendTo(target, result, jobId) {
     try {
-      prefillAsset(target, assetRef(await api.post("/assets", { from: { result: result.path } }), result.kind));
+      prefillAsset(target, assetRef(await api.post("/assets", { from: { result: result.path }, job_id: jobId }), result.kind));
       navigate(`#/apps/${target.id}`);
     } catch (error) { toast(error.message, "err"); }
   }
-  function lightbox(result, job) {
+  async function lightbox(result, job) {
     // With a known uploaded source (Enquadrar imagem) we reframe that file; otherwise the result itself is the base.
     // Reframing always starts from that original, never from a previous reframe.
-    const state = stateFor(job), source = state.source;
+    const mine = ++lightboxRequest;
+    const state = stateFor(job, result);
+    let sourceError = "";
+    if (job.app === "frame") {
+      try {
+        const { source, settings } = await api.get(`/jobs/${encodeURIComponent(job.id)}/frame-source`);
+        if (mine !== lightboxRequest) return;
+        state.source = source;
+        if (!state.ratio && settings) {
+          state.ratio = settings.ratio || null;
+          state.fit = settings.fit || "Preencher";
+          if (settings.focus?.length === 2) state.focus = { x: settings.focus[0], y: settings.focus[1] };
+        }
+      } catch (error) {
+        state.source = null;
+        sourceError = error.message || "Não consegui recuperar a imagem original.";
+      }
+      if (!state.source && !sourceError) sourceError = "A imagem original não está disponível.";
+    }
+    if (mine !== lightboxRequest) return;
+    closeLightbox?.();
+    const source = state.source;
     const original = source ? { ...source, kind: "image", path: null } : result;
     let view = "original", busy = false, follower = null;
     const { focus } = state;
@@ -534,7 +888,11 @@ export async function appView(id, navigate) {
     ratio = state.ratio || ratioField?.default;
     const shown = () => (view === "result" && reframedNow()) || original;
     const deliver = () => reframedNow() || original;
-    const close = () => { follower?.stop(); window.removeEventListener("resize", paintGuide); scrim.remove(); document.removeEventListener("keydown", onKey); };
+    const close = () => {
+      follower?.stop(); window.removeEventListener("resize", paintGuide);
+      scrim.remove(); document.removeEventListener("keydown", onKey);
+      if (closeLightbox === close) closeLightbox = null;
+    };
     const onKey = e => e.key === "Escape" && !document.querySelector(".dd-pop:not(.out)") && close();
     document.addEventListener("keydown", onKey);
 
@@ -589,10 +947,12 @@ export async function appView(id, navigate) {
     function setView(next) { view = next; paintMedia(); paintSide(); }
     async function apply() {
       if (busy) return;
+      state.revision++;
+      const requested = { ratio, fit, focus: [focus.x, focus.y], format: "PNG" };
       busy = true; paintSide();
       try {
-        const upload = source ? source : await api.post("/import", { path: original.path });
-        const started = await api.post("/jobs", { app: "frame", params: { image: [upload.id], ratio, fit, focus: [focus.x, focus.y], format: "PNG" } });
+        const upload = source ? source : await api.post("/import", { path: original.path, job_id: job.id });
+        const started = await api.post("/jobs", { app: "frame", params: { image: [upload.id], ...requested } });
         const out = await new Promise((resolve, reject) => {
           follower = api.follow(started.id, snap => {
             if (!isFinal(snap.status)) return;
@@ -602,7 +962,13 @@ export async function appView(id, navigate) {
             else reject(new Error(snap.message || "Não foi possível reenquadrar."));
           });
         });
-        state.reframed = out; state.resultJobId = started.id; state.ratio = ratio; state.fit = fit; view = "result"; persist(job, state); finished(job);
+        state.reframed = out; state.resultJobId = started.id;
+        state.ratio = ratio = requested.ratio;
+        state.fit = fit = requested.fit;
+        [focus.x, focus.y] = requested.focus;
+        view = "result";
+        persist(job, result, state);
+        if (current?.id === job.id) finished(job);
         store.refreshJobs().catch(() => {});
       } catch (error) { toast(error.message, "err"); }
       busy = false; paintMedia(); paintSide();
@@ -611,9 +977,10 @@ export async function appView(id, navigate) {
     function paintSide() {
       clear(side);
       const item = deliver();
-      const canReframe = original.kind === "image" && frameApp && !frameApp.blocked;
+      const canReframe = !sourceError && original.kind === "image" && frameApp && !frameApp.blocked;
       side.append(h("h3", null, job.title), h("p", { class: "mono dim" }, `${item.name} · ${fmtBytes(item.size || 0)}`),
         h("a", { class: "btn primary", href: api.url(item.url), download: item.name }, icon("download", "sm"), reframedNow() ? "Baixar reenquadrada" : "Baixar original"));
+      if (sourceError) side.append(h("p", { class: "hint", role: "status" }, sourceError));
       if (canReframe) {
         side.append(h("div", { class: "reframe" },
           h("div", { class: "label" }, h("span", null, "Reenquadrar")),
@@ -623,24 +990,32 @@ export async function appView(id, navigate) {
           h("button", { class: "btn", type: "button", disabled: busy, onclick: apply }, icon(busy ? "refresh" : "crop", "sm"), busy ? "Reenquadrando…" : "Aplicar enquadramento"),
           reframedNow() ? h("div", { class: "seg" }, [["original", "Ver original"], ["result", "Ver reenquadrada"]].map(([v, text]) =>
             h("button", { type: "button", "aria-pressed": String(view === v), onclick: () => setView(v) }, text))) : null,
-          state.reframed ? h("button", { class: "btn ghost sm", type: "button", onclick: () => { state.reframed = null; state.resultJobId = null; persist(job, state); finished(job); setView("original"); } }, icon("x", "sm"), "Descartar reenquadramento") : null));
+          state.reframed ? h("button", { class: "btn ghost sm", type: "button", disabled: busy, onclick: () => {
+            state.revision++;
+            state.reframed = null; state.resultJobId = null;
+            persist(job, result, state);
+            if (current?.id === job.id) finished(job);
+            setView("original");
+          } }, icon("x", "sm"), "Descartar reenquadramento") : null));
       }
-      side.append(sendMenu(item), h("button", { class: "btn ghost", type: "button", onclick: close }, "Fechar"));
+      side.append(sendMenu(item, item === state.reframed ? state.resultJobId : job.id), h("button", { class: "btn ghost", type: "button", onclick: close }, "Fechar"));
     }
     const scrim = h("div", { class: "scrim", onclick: e => e.target === scrim && close() },
       h("div", { class: "lightbox", role: "dialog", "aria-label": job.title }, media, side));
     paintMedia(); paintSide();
     window.addEventListener("resize", paintGuide);
     document.body.append(scrim);
+    closeLightbox = close;
   }
 
   // ---------- run ----------
   function missing() {
     const list = [];
     for (const f of app.fields) {
+      if (app.id === "storyboard" && f.id === "story") continue;
       if (f.required && f.type === "switch" ? !values[f.id] : f.required && !String(values[f.id] ?? "").trim()) list.push(f.label);
       if (f.type === "lights" && values[f.id].length < (f.min || 0)) list.push("uma luz");
-      if (f.type === "boxes" && values.mode !== "edit_instruction") {
+      if (f.type === "boxes" && !f.optional && values.mode !== "edit_instruction") {
         const maskAllowed = app.fields.some(x => x.id === "mask") && values.engine !== "moss";  // a drawn-over mask can replace the boxes, except for MOSS
         if (!values[f.id].length && !(maskAllowed && (values.mask || []).some(u => !u.pending))) list.push(maskAllowed ? "uma caixa ou uma máscara" : "pelo menos uma caixa");
       }
@@ -651,6 +1026,7 @@ export async function appView(id, navigate) {
         if (values[f.id].some(u => u.pending)) list.push("aguardando envio");
       }
     }
+    if (app.id === "storyboard" && (!Array.isArray(values.shot_plan?.shots) || values.shot_plan.shots.length < 2 || values.shot_plan.shots.length > 6 || values.shot_plan.shots.some(s => !s.title.trim() || s.title.trim().length > 40 || !s.prompt.trim() || s.prompt.trim().length > 600))) list.push("2 a 6 planos com título (até 40 caracteres) e descrição (até 600)");
     return list;
   }
   refresh.push(() => {
@@ -668,9 +1044,7 @@ export async function appView(id, navigate) {
       else params[f.id] = values[f.id];
     }
     try {
-      const sourceUpload = app.id === "frame" ? values.image?.[0] : null;
       const job = await api.post("/jobs", { app: app.id, params });
-      if (sourceUpload) stateFor(job, sourceUpload);
       store.lastJob(app.id, job.id);
       watch(job);
       store.refreshJobs().catch(() => {});
@@ -690,7 +1064,10 @@ export async function appView(id, navigate) {
     });
   }
   async function cancel(jobId) {
-    try { await api.post(`/jobs/${jobId}/cancel`); } catch (error) { toast(error.message, "err"); }
+    try {
+      const result = await api.post(`/jobs/${jobId}/cancel`);
+      if (!result.cancelled) toast("Este job já está finalizando ou terminou.");
+    } catch (error) { toast(error.message, "err"); }
   }
 
   // ---------- assemble ----------
@@ -712,17 +1089,149 @@ export async function appView(id, navigate) {
   }
   const hasSlots = app.fields.some(f => f.id === "slots");
   const sectionNodes = {};
+  function modeAwareControl(f) {
+    if (app.id === "chroma" && (f.id === "background_in" || f.id === "background_loop")) {
+      const isLoop = f.id === "background_loop";
+      const input = h("input", isLoop
+        ? { type: "checkbox", checked: !!values[f.id], onchange: () => { values[f.id] = input.checked; rerun(); } }
+        : { class: "input", type: "number", min: 0, step: 0.01, value: values[f.id] || 0, oninput: () => {
+          values[f.id] = input.value === "" ? 0 : Number(input.value);
+          if (values[f.id] !== 0) values.background_loop = false;
+          rerun();
+        } });
+      const wrap = h("div", null, isLoop ? h("label", { class: "switch" }, h("span", null, f.label), input)
+        : field(f.label, input, f.help));
+      refresh.push(() => {
+        const video = values.background?.[0]?.kind === "video";
+        wrap.hidden = !video;
+        if (!video) { values.background_in = 0; values.background_loop = false; }
+        if (isLoop) { input.checked = !!values.background_loop; input.disabled = Number(values.background_in) !== 0; }
+        else if (!video) input.value = "0";
+      });
+      return wrap;
+    }
+    const node = control(f);
+    if (!node || app.id !== "chroma") return node;
+    if (["key_color", "similarity", "blend", "despill"].includes(f.id)) {
+      const wrap = h("div", null, node);
+      refresh.push(() => { wrap.hidden = (values.external_matte || []).length > 0; });
+      return wrap;
+    }
+    if (f.id === "external_matte") {
+      const status = h("p", { class: "hint", role: "status" });
+      refresh.push(() => { status.textContent = (values.external_matte || []).length
+        ? "A máscara externa define o recorte. Os ajustes de cor ficam ocultos enquanto ela estiver selecionada."
+        : "Sem máscara externa, o recorte usa a cor do fundo."; });
+      return h("div", { class: "stack" }, node, status);
+    }
+    return node;
+  }
+  function storyboardEditor() {
+    const frames = [["", "Automático"], ["wide", "Geral"], ["medium", "Plano médio"], ["close", "Close-up"], ["ecu", "Detalhe"], ["ots", "Sobre o ombro"], ["low", "Contra-plongée"], ["high", "Plongée"], ["top", "Zenital"]];
+    const blank = () => ({ title: "", prompt: "", framing: null });
+    if (!Array.isArray(values.shot_plan?.shots)) values.shot_plan = { shots: [blank(), blank()] };
+    const list = h("div", { class: "storyboard-list" });
+    const status = h("p", { class: "hint", role: "status" });
+    let revision = 0, pending = false;
+    const changed = () => { revision++; rerun(); };
+    const paint = () => {
+      clear(list);
+      const shots = values.shot_plan.shots;
+      shots.forEach((shot, i) => {
+        const title = h("input", { class: "input", maxlength: 40, value: shot.title, placeholder: "Título do plano", "aria-label": `Título do plano ${i + 1}`, oninput: e => { shot.title = e.currentTarget.value; changed(); } });
+        const prompt = h("textarea", { class: "input", maxlength: 600, rows: 3, value: shot.prompt, placeholder: "Quem, ação, cenário e luz", "aria-label": `Descrição do plano ${i + 1}`, oninput: e => { shot.prompt = e.currentTarget.value; changed(); } });
+        const framing = h("select", { "aria-label": `Enquadramento do plano ${i + 1}`, onchange: e => { shot.framing = e.currentTarget.value || null; changed(); } }, ...frames.map(([value, label]) => h("option", { value }, label)));
+        framing.value = shot.framing || "";
+        const move = delta => { const other = i + delta; [shots[i], shots[other]] = [shots[other], shots[i]]; changed(); paint(); };
+        list.append(h("div", { class: "storyboard-shot" }, h("div", { class: "row" }, h("strong", null, `Plano ${i + 1}`),
+          h("button", { type: "button", class: "btn sm", disabled: i === 0, "aria-label": `Subir plano ${i + 1}`, onclick: () => move(-1) }, "↑"),
+          h("button", { type: "button", class: "btn sm", disabled: i === shots.length - 1, "aria-label": `Descer plano ${i + 1}`, onclick: () => move(1) }, "↓"),
+          h("button", { type: "button", class: "btn sm", disabled: shots.length <= 2, onclick: () => { shots.splice(i, 1); changed(); paint(); } }, "Remover")), title, prompt, framing));
+      });
+      add.disabled = shots.length >= 6;
+    };
+    const add = h("button", { type: "button", class: "btn sm", onclick: () => { values.shot_plan.shots.push(blank()); changed(); paint(); } }, "Adicionar plano");
+    const propose = h("button", { type: "button", class: "btn sm", onclick: async () => {
+      if (pending) return;
+      if (!String(values.story || "").trim()) { status.textContent = "Escreva a história para pedir uma proposta."; return; }
+      pending = true; propose.disabled = true; status.textContent = "Preparando proposta de planos…";
+      const before = revision;
+      try {
+        const result = await api.post("/storyboard/plan", { story: values.story, shots: Number(values.shots) });
+        if (revision !== before) { status.textContent = "A proposta chegou, mas suas edições foram mantidas. Peça outra proposta se quiser substituí-las."; return; }
+        if (!Array.isArray(result.shots) || result.shots.length < 2 || result.shots.length > 6 || result.shots.some(s => typeof s.title !== "string" || typeof s.prompt !== "string" || !frames.some(([value]) => value === (s.framing || "")))) throw new Error("A proposta recebida é inválida.");
+        values.shot_plan = { shots: result.shots.map(s => ({ title: s.title, prompt: s.prompt, framing: s.framing || null })) };
+        changed(); paint(); status.textContent = "Proposta pronta. Revise os planos antes de gerar imagens.";
+      } catch (error) { status.textContent = `Não foi possível propor planos: ${error.message}`; }
+      finally { pending = false; propose.disabled = false; }
+    } }, "Propor planos com IA");
+    paint();
+    return h("section", { class: "storyboard-editor", "aria-label": "Editor de planos" }, h("h4", null, "Planos"),
+      h("p", { class: "hint" }, "Crie os planos ou peça uma proposta. A geração de imagens acontece depois."), propose, status, list, add);
+  }
   const blocks = sections.map(sec => {
     const nodes = [];
     for (const f of sec.fields) {
-      const node = control(f);
+      const node = modeAwareControl(f);
       if (node) nodes.push(node);
+      if (app.id === "storyboard" && f.id === "shots") nodes.push(storyboardEditor());
       if (f.id === "model" && hasSlots) nodes.push(manualWrap);
     }
     sectionNodes[sec.name] = nodes;
     return h("section", { class: "fsec" }, sec.name ? h("h4", { class: "fsec-title" }, sec.name) : null, ...nodes);
   });
-  const extraNodes = extra.map(control).filter(Boolean);
+  function backgroundKeyframeEditor() {
+    const list = h("div", { class: "stack" });
+    const status = h("p", { class: "hint", role: "status" });
+    if (!Array.isArray(values.background_keyframes)) values.background_keyframes = [];
+    const paint = () => {
+      clear(list);
+      const keys = values.background_keyframes;
+      keys.forEach((key, index) => {
+        const controls = [["time", "Tempo (s)", 0, null, .01], ["x", "Posição horizontal", 0, 1, .01],
+          ["y", "Posição vertical", 0, 1, .01], ["zoom", "Zoom", 1, 2, .01]].map(([name, label, min, max, step]) => {
+          const input = h("input", { class: "input", type: "number", min, ...(max === null ? {} : { max }), step,
+            value: key[name], "aria-label": `${label} da chave ${index + 1}`, onchange: event => {
+              const raw = event.currentTarget.value;
+              const value = name === "time" ? Math.round(Number(raw) * 1e6) / 1e6 : Number(raw);
+              if (!raw || !Number.isFinite(value) || value < min || (max !== null && value > max) ||
+                  (name === "time" && (value <= 0 || keys.some((item, i) => i !== index && item.time === value)))) {
+                status.textContent = name === "time" ? "Use um tempo positivo diferente das outras chaves." : `Use ${label.toLowerCase()} entre ${min} e ${max}.`;
+                event.currentTarget.value = key[name]; return;
+              }
+              key[name] = value;
+              keys.sort((a, b) => a.time - b.time);
+              status.textContent = ""; paint(); rerun();
+            } });
+          return field(label, input);
+        });
+        list.append(h("div", { class: "storyboard-shot" }, h("div", { class: "row" }, h("strong", null, `Chave ${index + 1}`),
+          h("button", { type: "button", class: "btn sm", onclick: () => { keys.splice(index, 1); status.textContent = ""; paint(); rerun(); } }, "Remover")),
+          h("div", { class: "row" }, ...controls)));
+      });
+      add.disabled = keys.length >= 12;
+    };
+    const add = h("button", { type: "button", class: "btn sm", onclick: () => {
+      const keys = values.background_keyframes;
+      if (keys.length >= 12) return;
+      const last = keys.at(-1);
+      keys.push({ time: last ? Math.round((last.time + .5) * 1e6) / 1e6 : .5,
+        x: last?.x ?? .5, y: last?.y ?? .5, zoom: last?.zoom ?? 1 });
+      status.textContent = "Confirme que o tempo está dentro da tomada."; paint(); rerun();
+    } }, "Adicionar chave intermediária");
+    binders.background_keyframes = value => { values.background_keyframes = Array.isArray(value) ? structuredClone(value) : []; paint(); };
+    paint();
+    return h("div", { class: "stack" }, h("p", { class: "hint" }, "As chaves intermediárias usam segundos da tomada e ficam entre o primeiro e o último quadro."), list, add, status);
+  }
+  const motionFields = app.id === "chroma" ? extra.filter(f => /^background_(start|end)_/.test(f.id)) : [];
+  const extraNodes = extra.filter(f => !motionFields.includes(f)).map(modeAwareControl).filter(Boolean);
+  if (motionFields.length) {
+    extraNodes.unshift(h("section", { class: "fsec", "aria-label": "Movimento do cenário" },
+      h("h4", { class: "fsec-title" }, "Movimento do cenário"),
+      h("p", { class: "hint" }, "A posição usa a área disponível acima de 1×. Zero escolhe a esquerda ou o topo e 1 escolhe a direita ou a base."),
+      motionFields.map(modeAwareControl),
+      app.fields.some(f => f.id === "background_keyframes") ? backgroundKeyframeEditor() : null));
+  }
 
   if (setField) {
     // ---- Dock layout (image apps): one prompt bar at the bottom, settings behind chips, results above.
@@ -813,7 +1322,7 @@ export async function appView(id, navigate) {
       h("div", { class: "appview" },
         h("section", { class: "panel controls" },
           h("div", { class: "head" }, h("div", { class: "title" }, appGlyph(app.id), h("h2", null, app.title), starButton("app", app.id, { title: app.title })), h("p", { class: "muted" }, app.tagline), usesBar),
-          h("div", { class: "scroll" }, blocks, extra.length ? h("details", { class: "more" },
+          h("div", { class: "scroll" }, blocks, extra.length ? h("details", { class: "more", open: !!reopened },
             h("summary", null, h("span", null, "Ajustes avançados"), icon("chevron-down", "sm")), h("div", { class: "body" }, extraNodes)) : null),
           h("div", { class: "foot" }, advice, missingLine, runButton)),
         stage));
@@ -827,6 +1336,9 @@ export async function appView(id, navigate) {
   rerun();
   idle();
   const last = store.lastJob(app.id);
-  if (last) api.get(`/jobs/${last}`).then(job => { if (!current) watch(job); }).catch(() => store.lastJob(app.id, null));
-  return { el: root, destroy() { follower?.stop(); clearInterval(tick); } };
+  if (reopened?.job) watch(reopened.job);
+  else if (!reopened && last) api.get(`/jobs/${last}`).then(job => { if (!current) watch(job); }).catch(error => {
+    if (error.status === 404 && store.lastJob(app.id) === last) store.lastJob(app.id, null);
+  });
+  return { el: root, destroy() { follower?.stop(); clearInterval(tick); stopVideoReview?.(); cleanups.forEach(fn => fn()); } };
 }

@@ -46,7 +46,10 @@ class Recipe:
 
 def resolve(recipe, raw):
     """Check the form values against the recipe's inputs. Raises ValueError with the reason in plain language."""
-    raw = raw or {}
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("preencha um formulário com os campos da receita.")
     out = {}
     for spec in recipe.inputs:
         key, label = spec["id"], spec.get("label", spec["id"])
@@ -89,6 +92,12 @@ def medias(ids):
 
 
 # ---------------------------------------------------------------- CPU recipes
+def build_video_review(v, preview=False):
+    return {"nodes": [dict(id="continuity", label="Conferir continuidade", cap="video_quality_gate", inputs={"video": {"media": v["video"]}},
+                           params=dict(freeze_seconds=v["freeze_seconds"], freeze_noise=v.get("freeze_noise", .003), black_seconds=v["black_seconds"],
+                                       flicker_delta=v.get("flicker_delta", .18)))]}
+
+
 def build_polish(v, preview=False):
     return {"nodes": [
         dict(id="frame", label="Enquadrar cada imagem", cap="frame", each="image", inputs={"image": medias(v["images"])}, params=dict(ratio=v["ratio"], fit="Preencher")),
@@ -273,6 +282,13 @@ RATIOS = list(cf_finish.SIZES)
 GENRES = [v for v, _ in cf_director.options("genre")]
 
 RECIPES = {r.id: r for r in [
+    Recipe("conferir_continuidade", "Conferir continuidade do vídeo", "Localiza congelamentos, escuro, oscilações de luz e lacunas na cadência.", "Vídeo",
+           [dict(id="video", kind="video", label="Vídeo"),
+            dict(id="freeze_seconds", kind="number", label="Pouca variação por pelo menos (s)", min=.1, max=60, default=1),
+            dict(id="freeze_noise", kind="number", label="Limiar de pouca variação (0 a 1)", min=.000001, max=1, default=.003),
+            dict(id="black_seconds", kind="number", label="Trecho escuro mínimo (s)", min=.1, max=60, default=1),
+            dict(id="flicker_delta", kind="number", label="Variação mínima de luminosidade (0 a 1)", min=.01, max=1, default=.18)],
+           build_video_review, evidence="FFmpeg em CPU com clipes reais de teste"),
     Recipe("polir_lote", "Polir um lote de imagens", "Enquadra e dá o mesmo look a até 16 imagens, uma de cada vez; monta a folha e separa a mais nítida.", "Lote",
            [dict(id="images", kind="images", label="Imagens", min=1, max=16), _enum("ratio", "Proporção", RATIOS), _enum("look", "Look", cf_finish.LOOKS),
             dict(id="strength", kind="number", label="Intensidade do look", min=0, max=100, default=70)], build_polish,

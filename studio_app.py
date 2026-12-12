@@ -127,6 +127,8 @@ class LegacyContext:
 
 def gerar(prompt, negative, files, width, height, steps, cfg, seed, nimgs, choices, weights, composite_scene, mask_file, feather, model, curated, modo, escala, tile, pad, device, nitidez, progress=gr.Progress()):
     if not prompt or not prompt.strip(): raise gr.Error('Escreva um prompt.')
+    if modo == SEEDVR2_POST:
+        raise gr.Error('SeedVR2 após gerar não está conectado neste formulário. Gere a imagem e use a aba Upscale SeedVR2.')
     try: strengths=[float(x.strip()) for x in (weights or '').split(',') if x.strip()]
     except ValueError: raise gr.Error('Pesos das LoRAs precisam ser números separados por vírgula.')
     if any(not -2 <= x <= 2 for x in strengths): raise gr.Error('Use pesos entre -2 e 2.')

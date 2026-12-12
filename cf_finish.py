@@ -75,38 +75,101 @@ def image_edit(path, mode, look, strength, ratio, fit, format_name, directory, f
     return str(destination), f"{source.width} × {source.height} → {result.width} × {result.height} · {format_name}"
 
 
-def media_command(args, timeout):
+def media_command(args, timeout, *, binary=False):
     if not shutil.which(args[0]):
         raise ValueError(f"{args[0]} precisa estar disponível no ambiente.")
     try:
-        return subprocess.run(args, capture_output=True, text=True, check=True, timeout=timeout).stdout
+        return subprocess.run(args, capture_output=True, text=not binary, check=True, timeout=timeout).stdout
     except subprocess.CalledProcessError as exc:
-        detail = next((line for line in reversed(exc.stderr.splitlines()) if line.strip()), "arquivo inválido")
+        stderr = exc.stderr.decode(errors="replace") if binary else exc.stderr
+        detail = next((line for line in reversed(stderr.splitlines()) if line.strip()), "arquivo inválido")
         raise ValueError(f"{args[0]}: {detail}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"{args[0]} excedeu o tempo de processamento.") from exc
+    except OSError as exc:
+        raise ValueError(f"Não consegui iniciar {args[0]}.") from exc
 
 
 def video_duration(path):
-    raw = media_command(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                         "stream=duration:format=duration", "-of", "json", path], 20)
-    data = json.loads(raw)
-    streams = data.get("streams", [])
-    if not streams:
-        raise ValueError("O arquivo não contém uma faixa de vídeo.")
-    duration = streams[0].get("duration")
-    if duration in (None, "N/A"):
-        duration = data.get("format", {}).get("duration")
-    if duration in (None, "N/A") or not math.isfinite(float(duration)) or float(duration) <= 0:
-        raise ValueError("Não consegui determinar a duração do vídeo.")
-    return float(duration)
+    import cf_cinema
+    try:
+        return cf_cinema._stream_clock(path, "v:0")[1]
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        raise ValueError("Não consegui determinar a duração dos quadros do vídeo.") from exc
+
+
+def video_delivery_info(path):
+    """Read decoded frame count and the presentation clock of a delivered clip."""
+    from fractions import Fraction
+
+    data = json.loads(media_command(["ffprobe", "-v", "error", "-threads", "2", "-select_streams", "v:0",
+                                     "-count_frames", "-show_entries",
+                                     "stream=width,height,avg_frame_rate,nb_read_frames,duration",
+                                     "-of", "json", str(path)], 45))
+    try:
+        stream, = data["streams"]
+        fps = float(Fraction(stream["avg_frame_rate"]))
+        frames = int(stream["nb_read_frames"])
+        width, height = int(stream["width"]), int(stream["height"])
+        seconds = video_duration(path) if stream.get("duration") in (None, "N/A") else float(stream["duration"])
+        if min(fps, frames, width, height, seconds) <= 0 or not math.isfinite(seconds):
+            raise ValueError("Relógio de imagem inválido.")
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError("Não consegui confirmar quadros, formato e duração do vídeo entregue.") from exc
+    return dict(width=width, height=height, fps=fps, frames=frames, seconds=seconds)
+
+
+def compare_video_delivery(path, planned):
+    try:
+        actual = video_delivery_info(path)
+    except ValueError as exc:
+        return dict(status="unverified", detail=str(exc))
+    matched = (all(actual[key] == planned[key] for key in ("width", "height", "frames"))
+               and abs(actual["fps"] - planned["fps"]) < .001
+               and abs(actual["seconds"] - planned["seconds"]) < .002)
+    return dict(actual=actual, status="ok" if matched else "mismatch")
+
+
+def _audio_clock(path):
+    import cf_cinema
+    raw = media_command(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                         "stream=index", "-of", "json", str(path)], 20)
+    if not json.loads(raw).get("streams"):
+        return None
+    return cf_cinema._source_audio_probe(path, "vídeo")
+
+
+def _square_pixels(max_side=8192):
+    """Convert display proportions to square pixels for image files and thumbnails."""
+    display_width = "iw*if(gt(sar,0),sar,1)"
+    factor = f"min(1,{max_side}/max({display_width},ih))"
+    return f"scale=w='max(1,round({display_width}*{factor}))':h='max(1,round(ih*{factor}))':flags=lanczos,setsar=1"
+
+
+def _video_frame_filter(width, height, fit):
+    import cf_cinema
+    if fit == "Preencher":
+        return cf_cinema.cover_filter(width, height)
+    aspect = "iw/ih*if(gt(sar,0),sar,1)"
+    wider = f"gte({aspect},{width}/{height})"
+    w = f"if({wider},{width},max(2,trunc({height}*({aspect})/2)*2))"
+    h = f"if({wider},max(2,trunc({width}/({aspect})/2)*2),{height})"
+    return f"scale=w='{w}':h='{h}':flags=lanczos,setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
 
 
 def extract_frame(path, timestamp, destination):
-    media_command(["ffmpeg", "-v", "error", "-nostdin", "-y", "-ss", str(timestamp), "-i", path,
+    import cf_cinema
+    if not math.isfinite(timestamp) or timestamp < 0:
+        raise ValueError("Informe um tempo válido para extrair o quadro.")
+    _, length, shown = cf_cinema._stream_clock(path, "v:0", entry=timestamp)
+    if timestamp >= length:
+        raise ValueError("Nenhum quadro nesse ponto. Escolha um tempo anterior.")
+    media_command(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(path),
+                   "-vf", f"setpts=PTS-STARTPTS,trim=start={max(0, shown - .000001):.9f},{_square_pixels()}",
                    "-map", "0:v:0", "-frames:v", "1", "-threads", "1", str(destination)], 40)
     if not destination.is_file() or not destination.stat().st_size:
         raise ValueError("Nenhum quadro nesse ponto. Escolha um tempo anterior.")
+    return shown
 
 
 def video_edit(path, mode, start, duration, ratio, fit, mute, directory):
@@ -118,8 +181,8 @@ def video_edit(path, mode, start, duration, ratio, fit, mute, directory):
         raise ValueError(f"Escolha um tempo entre 0 e {total:.2f} s.")
     if mode == STILL:
         destination = output_path(directory, "quadro", ".png")
-        extract_frame(path, start, destination)
-        return None, str(destination), f"Quadro em {start:.2f} s."
+        shown = extract_frame(path, start, destination)
+        return None, str(destination), f"Quadro em {shown:.3f} s."
     if not math.isfinite(duration) or not .1 <= duration <= 180:
         raise ValueError("Escolha uma duração entre 0,1 e 180 s.")
     length = min(duration, total - start)
@@ -130,12 +193,12 @@ def video_edit(path, mode, start, duration, ratio, fit, mute, directory):
             for index in range(6):
                 timestamp = start + length * (index + .5) / 6
                 frame = Path(temp) / f"frame-{index}.png"
-                extract_frame(path, timestamp, frame)
+                shown = extract_frame(path, timestamp, frame)
                 with Image.open(frame) as opened:
                     tile = ImageOps.contain(opened.convert("RGB"), (300, 170), Image.Resampling.LANCZOS)
                 x, y = (index % 3) * 320 + 10, (index // 3) * 224 + 12
                 board.paste(tile, (x+(300-tile.width)//2, y+(170-tile.height)//2))
-                draw.text((x, y+183), f"{timestamp:.2f} s", fill="#ffffff")
+                draw.text((x, y+183), f"{shown:.2f} s", fill="#ffffff")
         destination = output_path(directory, "prancha", ".png")
         board.save(destination)
         return None, str(destination), f"6 quadros entre {start:.2f} e {start+length:.2f} s."
@@ -144,17 +207,30 @@ def video_edit(path, mode, start, duration, ratio, fit, mute, directory):
     if ratio == "Original":
         video_filter = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
     else:
-        w, h = SIZES[ratio]
-        if fit == "Preencher":
-            video_filter = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
-        else:
-            video_filter = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+        video_filter = _video_frame_filter(*SIZES[ratio], fit)
     destination = output_path(directory, "clipe", ".mp4")
-    args = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-ss", str(start), "-i", path,
-            "-t", str(length), "-map", "0:v:0"]
-    args += ["-an"] if mute else ["-map", "0:a:0?", "-c:a", "aac"]
-    args += ["-vf", video_filter, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+    import cf_cinema
+    _, _, shown = cf_cinema._stream_clock(path, "v:0", entry=start)
+    length = min(duration, total - shown)
+    video_filter = f"setpts=PTS-STARTPTS,trim=start={max(0, shown - .000001):.9f},setpts=PTS-STARTPTS,{video_filter}"
+    args = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", path]
+    audio = None if mute else _audio_clock(path)
+    silence = audio is not None and (audio[0] >= shown + length or audio[0] + audio[1] <= shown)
+    if silence:
+        args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+    args += ["-t", str(length), "-map", "0:v:0"]
+    if audio is None:
+        args += ["-an"]
+    elif silence:
+        args += ["-map", "1:a:0", "-c:a", "aac"]
+    else:
+        offset, _ = audio
+        trim = max(0.0, shown - offset)
+        delay = round(max(0.0, offset - shown) * 48000)
+        audio_filter = (f"aresample=48000,asetpts=PTS-STARTPTS,atrim=start={trim:.9f},asetpts=PTS-STARTPTS,"
+                        f"adelay={delay}S:all=1,apad=whole_dur={length:.9f},atrim=duration={length:.9f},asetpts=N/SR/TB")
+        args += ["-map", "0:a:0", "-af", audio_filter, "-c:a", "aac"]
+    args += ["-vf", video_filter, "-fps_mode", "vfr", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
              "-movflags", "+faststart", str(destination)]
     try:
         media_command(args, 600)
@@ -182,29 +258,33 @@ def video_sequence(paths, order, ratio, fit, mute, directory):
         if sorted(indexes) != list(range(1, len(paths) + 1)):
             raise ValueError("Use o número de cada clipe exatamente uma vez.")
     paths = [str(paths[index - 1]) for index in indexes]
-    durations = [video_duration(path) for path in paths]
-    if sum(durations) > 180:
+    lengths = [video_duration(path) for path in paths]
+    if sum(lengths) > 180:
         raise ValueError("A sequência pode ter até 180 s no total.")
+    counts = [max(1, round(length * 24)) for length in lengths]
+    durations = [count / 24 for count in counts]
 
     width, height = SEQUENCE_SIZES[ratio]
-    if fit == "Preencher":
-        framing = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
-    else:
-        framing = (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+    framing = _video_frame_filter(width, height, fit)
 
     args = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-filter_complex_threads", "2"]
     filters, segments = [], []
-    for i, (path, duration) in enumerate(zip(paths, durations)):
+    for i, (path, duration, count) in enumerate(zip(paths, durations, counts, strict=True)):
         args += ["-threads", "2", "-i", path]
-        filters.append(f"[{i}:v:0]{framing},setsar=1,fps=24,format=yuv420p,setpts=PTS-STARTPTS[v{i}]")
+        filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS,{framing},fps=24,format=yuv420p,"
+                       f"tpad=stop_mode=clone:stop={count},trim=end_frame={count},setpts=PTS-STARTPTS[v{i}]")
         segments.append(f"[v{i}]")
         if not mute:
-            audio = media_command(["ffprobe", "-v", "error", "-select_streams", "a:0",
-                                   "-show_entries", "stream=index", "-of", "csv=p=0", path], 20)
-            track = f"[{i}:a:0]" if audio.strip() else "anullsrc=r=48000:cl=stereo,"
-            filters.append(f"{track}aformat=sample_rates=48000:channel_layouts=stereo,"
-                           f"asetpts=PTS-STARTPTS,apad,atrim=duration={duration:.9f}[a{i}]")
+            audio = _audio_clock(path)
+            if audio is not None and audio[0] < duration and sum(audio) > 0:
+                offset, _ = audio
+                trim = max(0.0, -offset)
+                delay = round(max(0.0, offset) * 48000)
+                track = (f"[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS,"
+                         f"atrim=start={trim:.9f},asetpts=PTS-STARTPTS,adelay={delay}S|{delay}S,asetpts=N/SR/TB,")
+            else:
+                track = "anullsrc=r=48000:cl=stereo,"
+            filters.append(f"{track}apad=whole_dur={duration:.9f},atrim=duration={duration:.9f},asetpts=N/SR/TB[a{i}]")
             segments.append(f"[a{i}]")
     filters.append(f"{''.join(segments)}concat=n={len(paths)}:v=1:a={int(not mute)}[video]"
                    + ("" if mute else "[audio]"))
@@ -213,12 +293,12 @@ def video_sequence(paths, order, ratio, fit, mute, directory):
         args += ["-map", "[audio]", "-c:a", "aac", "-b:a", "192k"]
     destination = output_path(directory, "sequencia", ".mp4")
     try:
-        media_command(args + ["-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
+        media_command(args + ["-t", f"{sum(durations):.9f}", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
                               "-movflags", "+faststart", str(destination)], 600)
     except ValueError:
         destination.unlink(missing_ok=True)
         raise
-    return str(destination), f"{len(paths)} clipes · {width} × {height} · 24 fps · {sum(durations):.2f} s de entrada"
+    return str(destination), f"{len(paths)} clipes · {width} × {height} · 24 fps · {sum(durations):.2f} s"
 
 
 def compare_images(before_path, after_path, directory):

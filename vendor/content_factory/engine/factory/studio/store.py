@@ -29,6 +29,19 @@ def new_slug(title: str) -> str:
     return slug
 
 
+def reserve_slug(title: str) -> str:
+    """Reserve a unique episode directory atomically across concurrent creators."""
+    EPISODES.mkdir(parents=True, exist_ok=True)
+    base = f"{time.strftime('%Y-%m-%d')}-{slugify(title)}"
+    slug, n = base, 2
+    while True:
+        try:
+            (EPISODES / slug).mkdir()
+            return slug
+        except FileExistsError:
+            slug, n = f"{base}-{n}", n + 1
+
+
 def read_json(p: Path, default=None):
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
 

@@ -1,5 +1,7 @@
 """Image model recipes for the existing local ComfyUI executor."""
 
+import hashlib
+import json
 import math
 import os
 import secrets
@@ -100,6 +102,40 @@ PRESETS = {p.key: p for p in (
     Preset("sdxl", "SDXL 1.0 · Checkpoint Civitai", ("SDXL 1.0",), "", "EmptyLatentImage", 28, 6, {}),
     Preset("sd15", "Stable Diffusion 1.5 · Checkpoint Civitai", ("SD 1.5",), "", "EmptyLatentImage", 25, 7, {}),
 )}
+
+
+def weight_complete(path, expected_size=None):
+    """Check size and safetensors layout without reading multi-GB tensor data."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        if not path.is_file() or size == 0 or (expected_size and size != expected_size):
+            return False
+        if path.suffix.lower() != ".safetensors":
+            return True
+        with path.open("rb") as handle:
+            prefix = handle.read(8)
+            if len(prefix) != 8:
+                return False
+            length = int.from_bytes(prefix, "little")
+            if length < 2 or length > 100_000_000 or length > size - 8:
+                return False
+            header = json.loads(handle.read(length))
+        if not isinstance(header, dict):
+            return False
+        tensors = [value for key, value in header.items() if key != "__metadata__"]
+        if not tensors:
+            return False
+        ends = []
+        for tensor in tensors:
+            offsets = tensor.get("data_offsets")
+            if (not isinstance(offsets, list) or len(offsets) != 2 or
+                    any(type(n) is not int for n in offsets) or not 0 <= offsets[0] <= offsets[1]):
+                return False
+            ends.append(offsets[1])
+        return max(ends) == size - 8 - length
+    except (OSError, ValueError, TypeError, AttributeError, UnicodeDecodeError):
+        return False
 PROMPT_UPSAMPLER = (FLUX3, "text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors")
 UPSAMPLE_INSTRUCTIONS = (
     "Expand the request into one detailed English caption for an image generation model. "
@@ -279,19 +315,43 @@ def models_root():
 
 def stage_local(directory, name, source):
     target = models_root() / directory / name
-    if target.is_file() and target.stat().st_size:
-        return target
-    # Hugging Face snapshots point to cache blobs through relative symlinks.
-    # Resolve the blob before hardlinking it into a different directory.
     source = Path(source).resolve(strict=True)
     target.parent.mkdir(parents=True, exist_ok=True)
+
+    def check_existing():
+        try:
+            if os.path.samefile(source, target):
+                return target
+        except FileNotFoundError:
+            if os.path.lexists(target):
+                raise ValueError(f"O arquivo {name} já existe no worker e não pode ser comparado.") from None
+            return None
+        if not target.is_file() or source.stat().st_size != target.stat().st_size:
+            raise ValueError(f"O arquivo {name} já existe no worker com conteúdo diferente.")
+        def digest(path):
+            h = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return h.digest()
+        if digest(source) != digest(target):
+            raise ValueError(f"O arquivo {name} já existe no worker com conteúdo diferente.")
+        return target
+
+    existing = check_existing()
+    if existing is not None:
+        return existing
+    # Stage on the destination filesystem, then publish without replacing a concurrent writer.
     with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         partial = Path(staging) / name
         try:
             os.link(source, partial)
         except OSError:
             shutil.copyfile(source, partial)
-        partial.replace(target)
+        try:
+            os.link(partial, target)
+        except FileExistsError:
+            return check_existing()
     return target
 
 
@@ -306,8 +366,14 @@ def prepare(session, graph, progress, *, sources, uploads, pending=(), asset_dir
     root = models_root()
     for directory, name, source in sources:
         target = root / directory / name
-        if target.is_file() and target.stat().st_size:
+        if not isinstance(source, tuple):
+            progress(0.12, desc=f"Preparando {name}")
+            stage_local(directory, name, source)
             continue
+        if target.exists() or target.is_symlink():
+            if weight_complete(target):
+                continue
+            raise ValueError(f"{target.name} está incompleto ou inválido; arquivo preservado. Verifique-o antes de tentar novamente.")
         progress(0.12, desc=f"Preparando {name}")
         if isinstance(source, tuple):
             repo, filename, *revision = source
@@ -316,8 +382,9 @@ def prepare(session, graph, progress, *, sources, uploads, pending=(), asset_dir
                                   token=os.getenv("HF_TOKEN") or None, progress=progress)
             except download.DownloadError as exc:
                 raise ValueError(f"{exc} Confira o acesso a {repo} e o Secret HF_TOKEN.") from None
+            if not weight_complete(target):
+                raise ValueError(f"{target.name} está incompleto ou inválido; arquivo preservado.")
             continue
-        stage_local(directory, name, source)
     worker_schema(session, graph, check_files=True)
     if uploads:
         progress(0.15, desc="Enviando referências ao ComfyUI")

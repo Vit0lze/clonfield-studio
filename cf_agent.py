@@ -16,6 +16,7 @@ alone: see `Toolbox.allow_confirm`).
 
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -81,23 +82,30 @@ class OpenAICompatProvider:
         if self.name == "colibri":
             body["enable_thinking"] = False  # colibri's extension is top-level; chat_template_kwargs is llama.cpp's
         try:
-            cf_llm.ensure_gpu_free()
+            with cf_llm.reserve_gpu():
+                response = requests.post(f"{self.base}/v1/chat/completions", json=body, timeout=self.timeout)
+                response.raise_for_status()
         except cf_llm.LLMError as exc:
             raise AgentError(str(exc)) from None
-        try:
-            response = requests.post(f"{self.base}/v1/chat/completions", json=body, timeout=self.timeout)
-            response.raise_for_status()
         except requests.RequestException as exc:
-            raise AgentError(f"O llama-server não respondeu: {exc}") from None
-        message = response.json()["choices"][0]["message"]
-        calls = []
-        for i, c in enumerate(message.get("tool_calls") or []):
-            try:
-                args = json.loads(c["function"].get("arguments") or "{}")
-            except ValueError:
-                args = {}
-            calls.append(dict(id=c.get("id") or f"call_{i}", name=c["function"]["name"], args=args))
-        return dict(text=(message.get("content") or "").strip(), calls=calls, model=self.model)
+            raise AgentError(f"O servidor de texto não respondeu: {exc}") from None
+        try:
+            message = response.json()["choices"][0]["message"]
+            text = message.get("content")
+            raw_calls = message.get("tool_calls")
+            if (text is not None and not isinstance(text, str)) or (raw_calls is not None and not isinstance(raw_calls, list)):
+                raise ValueError
+            calls = []
+            for i, raw in enumerate(raw_calls or []):
+                function = raw["function"]
+                name, args = function["name"], json.loads(function["arguments"])
+                ident = raw.get("id") or f"call_{i}"
+                if not isinstance(name, str) or not name or not isinstance(args, dict) or not isinstance(ident, str):
+                    raise ValueError
+                calls.append(dict(id=ident, name=name, args=args))
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            raise AgentError("O servidor de texto retornou uma resposta de agente inválida.") from None
+        return dict(text=(text or "").strip(), calls=calls, model=self.model)
 
 
 def choose_provider():
@@ -169,7 +177,8 @@ class Toolbox:
         return graph
 
     def compact(self, d):
-        return dict(id=d["id"], title=d["title"], what=d["tagline"], kind=d["kind"], inputs=[f'{p["name"]}:{p["type"]}' + ("" if p["required"] else "?") for p in d["inputs"]],
+        return dict(id=d["id"], title=d["title"], what=d["tagline"], kind=d["kind"], inputs=[f'{p["name"]}:' + "|".join((p["type"], *p.get("alternatives", ()))) +
+                            ("" if p["required"] else "?") for p in d["inputs"]],
                     outputs=[f'{p["name"]}:{p["type"]}' for p in d["outputs"]], params=list(d["params"]), lane=d["requires"]["lane"], risk=d["risk"], state=d["validation"]["state"])
 
     # -- tools
@@ -197,13 +206,19 @@ class Toolbox:
             return dict(ok=False, errors=[e["message"] for e in report["errors"]])
         return dict(ok=True, **{k: v for k, v in report["resources"].items()}, nodes=len(report["order"]))
 
-    def execute_graph(self, graph_json, force=None):
-        graph = self.graph(graph_json)
-        report = dag.validate(graph, self.registry, self.env.tier, self.env.resolve_media)
+    def _execution_error(self, report):
         if not report["ok"]:
             return dict(status="invalid", errors=[e["message"] for e in report["errors"]])
         if report["resources"]["risk"] != "low" and not self.allow_confirm:
             return dict(status="needs_confirmation", reason=f"o grafo usa uma capacidade de risco {report['resources']['risk']}; peça ao usuário para confirmar antes de executar")
+        return None
+
+    def execute_graph(self, graph_json, force=None):
+        graph = self.graph(graph_json)
+        report = dag.validate(graph, self.registry, self.env.tier, self.env.resolve_media)
+        error = self._execution_error(report)
+        if error:
+            return error
         return self.host.run(graph, [f.strip() for f in str(force or "").split(",") if f.strip()], report["resources"])
 
     def search_models(self, role, family, query="", source="local"):
@@ -291,14 +306,15 @@ class Toolbox:
             chosen = cf_recipes.get(recipe, self.env.base)
         except KeyError:
             raise ValueError(f"receita «{recipe}» não existe. Use list_recipes.") from None
-        runs = []
+        prepared = []
         for raw in sets:
             graph = chosen.build(cf_recipes.resolve(chosen, raw))
-            result = self.execute_graph(json.dumps(graph))
-            runs.append(result)
-            if result.get("status") in ("invalid", "needs_confirmation"):
-                break
-        return dict(recipe=recipe, runs=runs)
+            report = dag.validate(graph, self.registry, self.env.tier, self.env.resolve_media)
+            error = self._execution_error(report)
+            if error:
+                return dict(recipe=recipe, runs=[error], status=error["status"])
+            prepared.append((graph, report["resources"]))
+        return dict(recipe=recipe, runs=self.host.run_batch(prepared))
 
     def system_info(self):
         import shutil
@@ -320,14 +336,23 @@ class Toolbox:
 
     def free_memory(self):
         import requests
+        import cf_worker
         import cf_workflows
+        gate = self.host.manager.gpu_gate
+        if not gate.acquire(blocking=False):
+            return dict(ok=False, note="a GPU está ocupada; aguarde o job terminar")
         try:
-            with requests.Session() as session:
-                session.trust_env = False
-                response = session.post(f"{cf_workflows.SERVER}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+            with cf_worker.reserve_idle() as idle:
+                if not idle or self.host.manager.gpu_active:
+                    return dict(ok=False, note="o ComfyUI está ocupado; aguarde o job terminar")
+                with requests.Session() as session:
+                    session.trust_env = False
+                    response = session.post(f"{cf_workflows.SERVER}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
             return dict(ok=response.ok, note="modelos descarregados; o próximo job recarrega os pesos" if response.ok else f"o ComfyUI recusou (HTTP {response.status_code})")
         except requests.RequestException:
             return dict(ok=False, note="o ComfyUI não respondeu; nada foi descarregado")
+        finally:
+            gate.release()
 
     def inspect_artifact(self, ref):
         return self.host.inspect(ref)
@@ -366,15 +391,22 @@ def run_agent(provider, toolbox, user_text, history=(), max_steps=MAX_STEPS, on_
                     result = tool["fn"](**{k: v for k, v in (call["args"] or {}).items() if k in tool["parameters"]["properties"]})
                 except Exception as exc:  # the model gets the reason and may try again
                     result = dict(error=f"{type(exc).__name__}: {exc}"[:600])
+            execution = result.get("execution")
+            status = execution.get("status") if isinstance(execution, dict) else result.get("status")
             text = json.dumps(result, ensure_ascii=False, default=str)
             if len(text) > RESULT_LIMIT:
                 result = dict(truncated=True, preview=text[:RESULT_LIMIT])
             messages.append(dict(role="tool", id=call["id"], name=call["name"], result=result))
-            entry = dict(step=step, tool=call["name"], args=call["args"], ok="error" not in result and result.get("status") not in ("invalid",), ms=round((time.monotonic() - began) * 1000),
+            entry = dict(step=step, tool=call["name"], args=call["args"], ok="error" not in result and status not in ("invalid", "needs_confirmation"), ms=round((time.monotonic() - began) * 1000),
                          result=text[:700])
             trace.append(entry)
             if on_step:
                 on_step(entry)
+            if status == "needs_confirmation":
+                final, stop = "O fluxo precisa da sua confirmação para executar.", "confirmação necessária"
+                break
+        if stop == "confirmação necessária":
+            break
         if cf_llm.gpu_busy():  # a tool started a GPU job: the text model is unloaded while it runs, so the turn ends here with a fixed answer
             final, stop = GPU_NOTE, "job de GPU iniciado"
             break
@@ -398,29 +430,47 @@ class LocalHost:
         return self.media_list()
 
     def run(self, graph, force, resources):
-        box = {}
+        return self.run_batch([(graph, resources)], force)[0]
 
+    def run_batch(self, prepared, force=()):
+        resolved, pinned = {}, []
+        for graph, resources in prepared:
+            graph, env = self.env.pin_media(graph, resolved)
+            report = dag.validate(graph, self.registry, env.tier, env.resolve_media)
+            if not report["ok"]:
+                return [dict(status="invalid", errors=[error["message"] for error in report["errors"]])]
+            pinned.append((graph, env, resources))
+        return [self._run_pinned(graph, env, force, resources) for graph, env, resources in pinned]
+
+    def _run_pinned(self, graph, env, force, resources):
+        box = {}
+        settled = threading.Event()
         run_id = uuid.uuid4().hex[:12]
         box["run_id"] = run_id
 
         def runner(ctx):
-            box["run"] = dag.execute(graph, self.registry, self.env, ctx, run_id=run_id, force=force)
-            result = dag.job_result(box["run"])
-            if self.on_result:
-                self.on_result(result if isinstance(result, list) else [], ctx.job)
-            return result
+            box["run"] = dag.execute(graph, self.registry, env, ctx, run_id=run_id, force=force, job_id=ctx.job.id)
+            return dag.job_result(box["run"])
+
+        def finish(job):
+            try:
+                dag.finish_publication(env, job)
+                if self.on_result and job.status == "concluído" and not job.persistence_warning:
+                    self.on_result([env.out_dir / item["path"] for item in job.results], job)
+            finally:
+                settled.set()
 
         lane = resources["lane"]
         plan = [dict(id=n.get("id"), cap=n.get("cap"), params=n.get("params") or {}) for n in graph["nodes"]]  # what the agent built, readable while the job runs
-        job = self.manager.submit("dag", "Agente · " + ", ".join(n["cap"] for n in graph["nodes"])[:60], {"run": run_id, "plan": plan}, lane, runner)
+        job = self.manager.submit("dag", "Agente · " + ", ".join(n["cap"] for n in graph["nodes"])[:60],
+                                  {"run": run_id, "plan": plan, "_asset_versions": env.asset_versions}, lane, runner,
+                                  on_finish=finish, require_all_files=True)
         self.runs[job.id] = box
         if self.on_job:
             self.on_job(job)
         if lane != "cpu":
             return dict(status="queued", job_id=job.id, lane=lane, note="job de GPU em andamento; acompanhe com job_status")
-        deadline = time.monotonic() + self.wait
-        while job.status not in ("concluído", "falhou", "cancelado", "travado") and time.monotonic() < deadline:
-            time.sleep(0.15)
+        settled.wait(self.wait)
         return self.describe(job)
 
     def describe(self, job):
@@ -430,7 +480,8 @@ class LocalHost:
             out["recomputed"], out["cached"] = run["recomputed"], run["cached"]
             out["outputs"] = [dict(node=nid, port=port, type=o["type"], ref=Path(o["path"]).resolve().relative_to(self.env.out_dir.resolve()).as_posix() if o.get("path") else None,
                                    value=o.get("value") if not o.get("path") else None, sha256=o["sha256"][:12])
-                              for nid, outputs in run["final"].items() for port, o in outputs.items()]
+                              for nid, outputs in run["final"].items() for port, artifacts in outputs.items()
+                              for o in (artifacts if isinstance(artifacts, list) else [artifacts])]
         return {k: v for k, v in out.items() if v is not None}
 
     def job(self, job_id):

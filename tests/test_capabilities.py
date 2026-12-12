@@ -47,6 +47,7 @@ def test_every_app_is_reachable_as_a_capability_with_types_from_its_form(world):
     animate = registry.get("app.animate")
     assert animate.inputs[0].type == "image" and animate.outputs[0].type == "video"
     assert registry.get("app.openjutsu").risk == "high"
+    assert registry.get("app.chroma").params["background_keyframes"]["type"] == "list"
 
 
 def test_bindings_point_at_real_apps_and_capabilities(world):
@@ -85,3 +86,26 @@ def test_params_are_checked_with_reasons(world):
     assert caps.check_params(up, {"scale": 2, "sharpen": 10}) == []
     problems = " | ".join(caps.check_params(up, {"scale": 9, "mode": "inexistente", "nope": 1}))
     assert "scale" in problems and "mode" in problems and "nope" in problems
+
+
+def test_chroma_accepts_moving_background_in_dag_and_saved_flow(world):
+    import cf_dag
+    import cf_myflows
+
+    registry, tier = world
+    graph = {"nodes": [{"id": "comp", "cap": "app.chroma", "inputs": {
+        "video": {"media": "plate"}, "background": {"media": "scenario"},
+    }}]}
+    for kind in ("image", "video"):
+        def resolve(ident):
+            return {"type": kind if ident == "scenario" else "video"}
+
+        report = cf_dag.validate(graph, registry, tier, resolve)
+        assert report["ok"], report
+        _, slots = cf_myflows._media_slots(graph, registry, resolve)
+        assert [field["kind"] for field in slots] == ["video", kind]
+
+    assert any(item["id"] == "app.chroma" for item in registry.catalog(accepts="video"))
+    wrong = cf_dag.validate(graph, registry, tier,
+                            lambda ident: {"type": "audio" if ident == "scenario" else "video"})
+    assert any(error["code"] == "type_mismatch" for error in wrong["errors"])

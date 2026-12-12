@@ -75,6 +75,11 @@ def loudness(src: Path, out: Path, target: float = LOUDNESS) -> dict:
     spec = f"loudnorm=I={target}:TP={TRUE_PEAK}:LRA=11"
     probe = _ffmpeg("-i", str(src), "-af", f"{spec}:print_format=json", "-vn", "-f", "null", "-")
     m = json.loads(re.findall(r"\{[^{}]+\}", probe.stderr)[-1])
+    if float(m["input_i"]) == float("-inf") and float(m["input_tp"]) == float("-inf"):
+        # Silence has no measurable loudness. FFmpeg cannot use its infinite
+        # measurements in pass two, and copying preserves streams and timing.
+        shutil.copyfile(src, out)
+        return {"before": float("-inf"), "after": float("-inf")}
     applied = (
         f"{spec}:measured_I={m['input_i']}:measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
         f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true"
@@ -114,12 +119,13 @@ def mix_music(video: Path, music: Path, out: Path, seconds: float) -> None:
     fade_out = max(0.0, seconds - 2.5)
     bed = (
         f"[1:a]atrim=0:{seconds:.3f},afade=t=in:d=1.2,afade=t=out:st={fade_out:.3f}:d=2.5,"
-        f"aformat=sample_rates=48000:channel_layouts=stereo"
+        f"aformat=sample_rates=48000:channel_layouts=stereo,asetnsamples=n=1024:p=0"
     )
     if has_audio(video):
         graph = (
             f"{bed},volume={MUSIC_UNDER_VOICE}dB[bed];"
-            "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[voice][key];"
+            f"[0:a]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad=whole_dur={seconds:.3f},"
+            f"atrim=duration={seconds:.3f},asetnsamples=n=1024:p=0,asplit=2[voice][key];"
             "[bed][key]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=450[ducked];"
             "[voice][ducked]amix=inputs=2:normalize=0:duration=first[a]"
         )

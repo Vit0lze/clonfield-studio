@@ -100,11 +100,32 @@ def probe_media(path, kind):
     if stream is None:
         raise ValueError("O arquivo não contém vídeo.")
     from fractions import Fraction
+    try:
+        duration = float(stream.get("duration") or "nan")
+    except (TypeError, ValueError):
+        duration = float("nan")
+    if not math.isfinite(duration) or duration <= 0:
+        # Container duration may include longer audio; derive video duration from actual frames instead.
+        frames_probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-show_entries",
+             "frame=best_effort_timestamp_time,pkt_duration_time,duration_time", "-of", "json", str(path)],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        frames = json.loads(frames_probe.stdout).get("frames", [])
+        try:
+            first, last = frames[0], frames[-1]
+            duration = (float(last["best_effort_timestamp_time"])
+                        + float(last.get("duration_time") or last["pkt_duration_time"])
+                        - float(first["best_effort_timestamp_time"]))
+        except (IndexError, KeyError, TypeError, ValueError):
+            raise ValueError("Não consegui determinar a duração da faixa de vídeo; converta o clipe para um formato com timestamps válidos.") from None
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Não consegui determinar a duração da faixa de vídeo; converta o clipe para um formato com timestamps válidos.")
     return {
         "width": stream["width"], "height": stream["height"],
         "frames": int(stream.get("nb_read_frames") or 0),
         "fps": float(Fraction(stream["avg_frame_rate"])),
-        "duration": float(info["format"]["duration"]),
+        "duration": duration,
         "audio": any(item["codec_type"] == "audio" for item in info["streams"]),
     }
 
@@ -164,9 +185,19 @@ class WorkerError(RuntimeError):
         super().__init__(f"{node}: {message[:800]}" if node else message[:800])
 
 
-def download_result(session, prompt_id, directory, suffix, timeout=900):
+class Cancelled(RuntimeError):
+    pass
+
+
+def _check_cancel(control):
+    if control is not None and control.cancelled:
+        raise Cancelled("Cancelado por você.")
+
+
+def download_result(session, prompt_id, directory, suffix, timeout=900, control=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        _check_cancel(control)
         response = session.get(f"{SERVER}/history/{prompt_id}", timeout=20)
         response.raise_for_status()
         result = response.json().get(prompt_id)
@@ -189,6 +220,7 @@ def download_result(session, prompt_id, directory, suffix, timeout=900):
             try:
                 with partial.open("wb") as file:
                     for chunk in response.iter_content(1024 * 1024):
+                        _check_cancel(control)
                         file.write(chunk)
                 probe_media(partial, "Vídeo" if suffix == ".mp4" else "Imagem")
                 partial.replace(path)
@@ -206,11 +238,13 @@ def persist(folder, job):
     temporary.replace(path)
 
 
-def collect(session, folder, job, timeout):
+def collect(session, folder, job, timeout, control=None):
     suffix = ".mp4" if job["kind"] == "Vídeo" else ".png"
     try:
-        output = download_result(session, job["prompt_id"], folder, suffix, timeout)
+        output = download_result(session, job["prompt_id"], folder, suffix, timeout, control)
         job["output"] = probe_media(output, job["kind"])
+    except Cancelled as exc:
+        job.update(status="cancelado", error=str(exc))
     except WorkerError as exc:
         job.update(status="falhou", error=str(exc))
         if exc.out_of_memory:
@@ -236,14 +270,27 @@ def prepare_weights(session, graph, model, progress):
         raise ValueError(f"O worker ainda não vê {', '.join(missing)} no diretório {models}.")
 
 
-def submit(session, folder, job, graph):
+def submit(session, folder, job, graph, control=None):
+    import cf_worker
     job["status"] = "enviando"
     persist(folder, job)
-    response = session.post(SERVER + "/prompt", json={"prompt": graph}, timeout=25)
-    if not response.ok:
-        job["status"] = "falhou"
-        raise RuntimeError(response.text[:1200])
-    job.update(status="enviado", prompt_id=response.json()["prompt_id"])
+    origin = cf_worker.process_identity(SERVER)
+    try:
+        response = session.post(SERVER + "/prompt", json={"prompt": graph}, timeout=25)
+        if not response.ok:
+            if response.status_code in (400, 422):
+                job["status"] = "falhou"
+            raise RuntimeError(response.text[:1200])
+        prompt_id = response.json()["prompt_id"]
+        if not isinstance(prompt_id, str) or not prompt_id:
+            raise ValueError("O worker não informou um prompt_id válido.")
+    except (requests.RequestException, OSError, ValueError, RuntimeError, KeyError):
+        if job["status"] == "enviando":
+            cf_worker.quarantine_unknown(SERVER, origin if origin and cf_worker.process_identity(SERVER) == origin else None)
+        raise
+    job.update(status="enviado", prompt_id=prompt_id)
+    if control is not None:
+        control.prompt_id = job["prompt_id"]
     persist(folder, job)
 
 
@@ -259,8 +306,24 @@ def upload_input(session, path):
     return "/".join(filter(None, (info.get("subfolder"), info["name"])))
 
 
-def collect_with_fallback(session, folder, job, timeout, progress):
-    collect(session, folder, job, timeout)
+def collect_with_fallback(session, folder, job, timeout, progress, control=None, stop_on_timeout=True):
+    import cf_workflows
+
+    def collect_owned():
+        prompt_id = job["prompt_id"]
+        try:
+            return collect(session, folder, job, timeout, control)
+        finally:
+            status = job.get("status")
+            stop = status not in ("concluído", "falhou") and stop_on_timeout
+            if not cf_workflows.settle_prompt(SERVER, prompt_id, stop=stop) and (stop_on_timeout or status != "aguardando_coleta"):
+                job.update(status="falhou", error="Não foi possível confirmar a parada do prompt SeedVR2; verifique a fila do ComfyUI.")
+                job.pop("out_of_memory", None)
+                persist(folder, job)
+            if control is not None:
+                control.prompt_id = None
+
+    collect_owned()
     if not job.get("out_of_memory") or job["model"] == LIGHT or not job.get("uploaded_file"):
         return job
     job["fallback"] = {"model": job["model"], "prompt_id": job.pop("prompt_id"), "error": job.pop("error")}
@@ -273,24 +336,28 @@ def collect_with_fallback(session, folder, job, timeout, progress):
         graph = make_graph(job["kind"], job["uploaded_file"], LIGHT, job["scale"], job["seed"], 256, 5)
         progress(0.10, desc="VRAM insuficiente no 7B. Preparando 3B INT8.")
         prepare_weights(session, graph, LIGHT, progress)
-        submit(session, folder, job, graph)
-        progress(0.5, desc="Processando upscale com 3B INT8")
+        _check_cancel(control)
+        submit(session, folder, job, graph, control)
+    except Cancelled as exc:
+        job.update(status="cancelado", error=str(exc))
+        persist(folder, job)
+        return job
     except (requests.RequestException, OSError, ValueError, RuntimeError, KeyError) as exc:
         state = "envio_indeterminado" if job["status"] == "enviando" else "falhou"
         job.update(status=state, error=str(exc))
         persist(folder, job)
         return job
-    return collect(session, folder, job, timeout)
+    return collect_owned()
 
 
-def run(path, kind, profile, scale, seed, tile, output_dir, progress):
+def run(path, kind, profile, scale, seed, tile, output_dir, progress, control=None):
     """Holds the ComfyUI worker for the whole upscale (cf_worker.hold): it posts its own /prompt, so it must not overlap another job."""
     import cf_worker
     with cf_worker.hold(progress=lambda text: progress(0.01, desc=text)):
-        return _run(path, kind, profile, scale, seed, tile, output_dir, progress)
+        return _run(path, kind, profile, scale, seed, tile, output_dir, progress, control)
 
 
-def _run(path, kind, profile, scale, seed, tile, output_dir, progress):
+def _run(path, kind, profile, scale, seed, tile, output_dir, progress, control=None):
     media = validate(path, kind, profile, scale, seed, tile)
     pixels = media["width"] * media["height"] * float(scale)**2
     # Keep temporal context on small outputs while limiting DiT activation peaks at 1080p.
@@ -315,14 +382,18 @@ def _run(path, kind, profile, scale, seed, tile, output_dir, progress):
             filename = upload_input(session, path)
             job["uploaded_file"] = filename
             graph["1"]["inputs"]["file" if kind == "Vídeo" else "image"] = filename
-            submit(session, folder, job, graph)
+            _check_cancel(control)
+            submit(session, folder, job, graph, control)
+        except Cancelled as exc:
+            job.update(status="cancelado", error=str(exc))
+            persist(folder, job)
+            return job
         except (requests.RequestException, OSError, ValueError, RuntimeError, KeyError) as exc:
             state = "envio_indeterminado" if job["status"] == "enviando" else "falhou"
             job.update(status=state, error=str(exc))
             persist(folder, job)
             return job
-        progress(0.5, desc="Processando upscale")
-        return collect_with_fallback(session, folder, job, 900, progress)
+        return collect_with_fallback(session, folder, job, 900, progress, control)
 
 
 def recent_jobs(output_dir):
@@ -345,5 +416,5 @@ def reopen(output_dir, job_id, progress):
         # collect_with_fallback may post the 3B prompt: same worker owner rule as run()
         with cf_worker.hold(progress=lambda text: progress(0.01, desc=text)), requests.Session() as session:
             session.trust_env = False
-            return collect_with_fallback(session, folder, job, 4, progress)
+            return collect_with_fallback(session, folder, job, 4, progress, stop_on_timeout=False)
     return job

@@ -1,18 +1,22 @@
 """Storyboard: plan parsing/repair, the request sent to the model, the animatic (real ffmpeg), and the job orchestration with the model's reply
 and the image generation replaced by plain functions (the models need a local server and a GPU)."""
 
+import asyncio
 import json
 import subprocess
 
 import pytest
 from PIL import Image
+from httpx import ASGITransport, AsyncClient
 
+import cf_api
 import cf_apps
 import cf_cast
 import cf_jobs
 import cf_llm
 import cf_storyboard as sb
 import cf_tiers
+import cf_worker
 
 PLAN = {"shots": [dict(title="A chegada", prompt="@marina arrives at a rainy bus stop at night", framing="wide"),
                   dict(title="O encontro", prompt="@marina meets @Leo under a streetlight", framing="medium"),
@@ -118,7 +122,8 @@ def world(tmp_path, monkeypatch):
 
 def test_job_renders_each_planned_shot_through_the_image_job_and_returns_sheet_animatic_and_pictures(world):
     jobs, ctx = world
-    out = cf_apps.run_storyboard(ctx, dict(story="Marina perde o ônibus e se despede.", shots=3, model="flux2", aspect="9:16", seed=40, dir_genre="drama", dir_framing="auto", seconds=1), cf_tiers.detect())
+    plan = cf_apps.plan_storyboard(dict(story="Marina perde o ônibus e se despede.", shots=3))
+    out = cf_apps.run_storyboard(ctx, dict(shot_plan=plan, model="flux2", aspect="9:16", seed=40, dir_genre="drama", dir_framing="auto", seconds=1), cf_tiers.detect())
     assert [j["prompt"] for j in jobs][0].startswith("@Marina arrives") and [j["seed"] for j in jobs] == [40, 41, 42]
     assert [j["dir_framing"] for j in jobs] == ["wide", "medium", "close"] and all(j["dir_genre"] == "drama" and j["model"] == "flux2" and j["aspect"] == "9:16" and j["refs"] == [] for j in jobs)
     assert [p.name.split("-")[0].split(".")[0] for p in out[:2]] == ["storyboard", "animatic"] and out[1].suffix == ".mp4" and len(out) == 5
@@ -127,23 +132,79 @@ def test_job_renders_each_planned_shot_through_the_image_job_and_returns_sheet_a
 
 def test_job_keeps_an_explicit_framing_and_can_skip_the_animatic(world):
     jobs, ctx = world
-    out = cf_apps.run_storyboard(ctx, dict(story="x", shots=3, dir_framing="top", animatic=False), cf_tiers.detect())
+    plan = cf_apps.plan_storyboard(dict(story="x", shots=3))
+    out = cf_apps.run_storyboard(ctx, dict(shot_plan=plan, dir_framing="top", animatic=False), cf_tiers.detect())
     assert {j["dir_framing"] for j in jobs} == {"top"} and len(out) == 4 and out[0].suffix == ".png"
 
 
-def test_job_says_why_it_cannot_plan(world, monkeypatch):
+def test_planner_errors_and_runner_never_calls_llm(world, monkeypatch):
     jobs, ctx = world
     monkeypatch.setattr(cf_llm, "available", lambda: False)
     with pytest.raises(cf_jobs.JobError, match="modelo local"):
-        cf_apps.run_storyboard(ctx, dict(story="x", shots=3), cf_tiers.detect())
+        cf_apps.plan_storyboard(dict(story="x", shots=3))
     monkeypatch.setattr(cf_llm, "available", lambda: True)
     monkeypatch.setattr(cf_llm, "generate", lambda *a, **k: "isto não é um plano")
     with pytest.raises(cf_jobs.JobError, match="JSON"):
-        cf_apps.run_storyboard(ctx, dict(story="x", shots=3), cf_tiers.detect())
-    assert jobs == []  # nothing was rendered for a plan that could not be read
+        cf_apps.plan_storyboard(dict(story="x", shots=3))
+    with pytest.raises(cf_jobs.JobError, match="plano"):
+        cf_apps.run_storyboard(ctx, dict(story="x"), cf_tiers.detect())
+    assert jobs == []
+
+
+def test_edited_plan_validation_and_shared_refs(world, monkeypatch):
+    jobs, ctx = world
+    plan = cf_apps.plan_storyboard(dict(story="x", shots=3))
+    monkeypatch.setattr(cf_llm, "generate", lambda *a, **k: pytest.fail("GPU runner chamou LLM"))
+    cf_apps.run_storyboard(ctx, dict(shot_plan=plan, model="qwen21", refs=["reference.png"], animatic=False), cf_tiers.detect())
+    assert all(job["refs"] == ["reference.png"] for job in jobs)
+    with pytest.raises(cf_jobs.JobError, match="referências compartilhadas"):
+        cf_apps.run_storyboard(ctx, dict(shot_plan=plan, model="qwen21", refs=["x"] * 17), cf_tiers.detect())
+    invalid = {"shots": [dict(title="", prompt="x", framing="wide"), dict(title="b", prompt="x", framing=None)]}
+    with pytest.raises(cf_jobs.JobError, match="título"):
+        cf_apps.run_storyboard(ctx, dict(shot_plan=invalid), cf_tiers.detect())
+    invalid["shots"][0] = dict(title="a", prompt="@Desconhecido", framing="wide")
+    with pytest.raises(cf_jobs.JobError, match="Elenco"):
+        cf_apps.run_storyboard(ctx, dict(shot_plan=invalid), cf_tiers.detect())
 
 
 def test_app_is_registered(monkeypatch):
     monkeypatch.setenv("CLONFIELD_FAKE_VRAM", "15")
     fields = {f["id"]: f for f in cf_apps.registry()["storyboard"].fields(cf_tiers.detect())}
-    assert fields["story"]["required"] and fields["shots"]["default"] == 4 and "dir_genre" in fields and fields["animatic"]["default"] is True
+    assert fields["shot_plan"]["type"] == "hidden" and fields["refs"]["type"] == "files" and fields["shots"]["default"] == 4 and "dir_genre" in fields and fields["animatic"]["default"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_api_plans_before_gpu_and_renders_reviewed_edits(world, monkeypatch, asgi_loop_tick):
+    jobs, _ = world
+    base = cf_apps.ENV["base"]
+    monkeypatch.setattr(cf_llm, "release_gpu", lambda: True)
+    drafted = []
+
+    def model_reply(system, user):
+        assert not cf_llm.gpu_busy()
+        drafted.append(user)
+        return json.dumps(PLAN)
+
+    monkeypatch.setattr(cf_llm, "generate", model_reply)
+    app = cf_api.build_app(base, base / "outputs", lambda key: key == "test", "test")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver",
+                           headers={"Authorization": "Bearer test"}) as client:
+        endpoint = "/clonfield/api/storyboard/plan"
+        with cf_worker.hold():
+            busy = await client.post(endpoint, json={"story": "A viagem", "shots": 3})
+        assert busy.status_code == 400 and not drafted
+        proposed = (await client.post(endpoint, json={"story": "A viagem", "shots": 3})).raise_for_status().json()
+        assert len(drafted) == 1 and not jobs
+        proposed["shots"][0]["prompt"] = "@Marina waits under a blue umbrella"
+        request = {"app": "storyboard", "params": {"shot_plan": proposed, "model": "flux2", "animatic": False}}
+        submitted = (await client.post("/clonfield/api/jobs", json=request)).raise_for_status().json()
+        assert submitted["lane"] == "gpu"
+        for _ in range(100):
+            done = (await client.get(f"/clonfield/api/jobs/{submitted['id']}")).raise_for_status().json()
+            if done["status"] not in ("fila", "executando"):
+                break
+            await asyncio.sleep(0.03)
+        assert done["status"] == "concluído", done
+        assert len(drafted) == 1 and len(jobs) == 3
+        assert jobs[0]["prompt"] == proposed["shots"][0]["prompt"]

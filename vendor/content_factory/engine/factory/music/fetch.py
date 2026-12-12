@@ -83,6 +83,5 @@ def fetch(slug: str, moods: list[str], default: bool = False) -> dict:
         "moods": moods,
         **({"default": True} if default else {}),
     }
-    items = [t for t in library.tracks() if t["id"] != slug] + [track]
-    library.save(items)
+    library.upsert(track)
     return track

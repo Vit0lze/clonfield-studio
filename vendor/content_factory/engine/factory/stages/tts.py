@@ -9,6 +9,7 @@ seconds does not re-synthesise it.
 from __future__ import annotations
 
 import tempfile
+import wave
 from pathlib import Path
 
 from factory.core import Episode, digest, fresh, mark, voice_for
@@ -22,10 +23,19 @@ def synthesize(line: str, voice: dict, out: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         parts = []
         for k, (piece, pause) in enumerate(text.chunks(line)):
+            if not piece:
+                parts.append((None, pause))
+                continue
             spoken, wav = Path(tmp) / f"{k:02d}.raw.wav", Path(tmp) / f"{k:02d}.wav"
             say(piece, spoken)
             audio.trim(spoken, wav)  # engines pad each piece with silence: cut it, or a pause comes out twice as long
             parts.append((wav, pause))
+        if parts and parts[0][0] is None:
+            silence = Path(tmp) / "leading.wav"
+            with wave.open(str(parts[1][0]), "rb") as src, wave.open(str(silence), "wb") as dst:
+                dst.setparams(src.getparams())
+                dst.writeframes(b"")
+            parts[0] = (silence, parts[0][1])
         audio.join(parts, out)
 
 
@@ -40,7 +50,8 @@ def run(ep: Episode, profile: dict) -> None:
         if not line:
             continue
         raw, out = d / f"{i:02d}.raw.wav", d / f"{i:02d}.wav"
-        raw_key = digest(line, voice)
+        chunks = text.chunks(line)
+        raw_key = digest(line, voice, "leading-pause-v1") if chunks and not chunks[0][0] else digest(line, voice)
         if not fresh(raw, raw_key):
             synthesize(line, voice, raw)
             mark(raw, raw_key)

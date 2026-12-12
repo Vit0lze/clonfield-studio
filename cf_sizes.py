@@ -1,6 +1,9 @@
 """File sizes of the recipe weights, read from Hugging Face without downloading them (HEAD on the pinned revision) and cached."""
 
+import fcntl
 import json
+import os
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,7 +21,8 @@ def cache_path(base):
 
 def load(base):
     try:
-        return json.loads(cache_path(base).read_text(encoding="utf-8"))
+        result = json.loads(cache_path(base).read_text(encoding="utf-8"))
+        return result if isinstance(result, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -50,6 +54,23 @@ def sizes_for(base, preset_keys=None):
                 if size:
                     cache[key] = size
         with _lock:
-            cache_path(base).parent.mkdir(parents=True, exist_ok=True)
-            cache_path(base).write_text(json.dumps(cache), encoding="utf-8")
+            path = cache_path(base)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.with_name(path.name + ".lock").open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    current = load(base)
+                    current.update({key: cache[key] for key in missing if key in cache})
+                    fd, name = tempfile.mkstemp(prefix=".sizes-", suffix=".tmp", dir=path.parent)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            json.dump(current, handle)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(name, path)
+                    finally:
+                        Path(name).unlink(missing_ok=True)
+                    cache = current
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
     return {k: cache[k] for k in wanted if k in cache}

@@ -107,8 +107,8 @@ def test_high_risk_graph_needs_confirmation_and_creates_no_job(world):
     before = len(world.manager.jobs)
     result = agent.Toolbox(world.registry, big, world.host).execute_graph(g)
     assert result["status"] == "needs_confirmation" and len(world.manager.jobs) == before
-    small = world.tools().execute_graph(g)  # on the 15 GB tier it is no longer refused for VRAM (it offloads, slowly): the risk gate still stops it
-    assert small["status"] == "needs_confirmation" and len(world.manager.jobs) == before
+    small = world.tools().execute_graph(g)
+    assert small["status"] == "invalid" and len(world.manager.jobs) == before
 
 
 def test_search_models_finds_real_civitai_variants_and_downloads_nothing(world):
@@ -302,3 +302,34 @@ def test_revise_run_recomputes_only_what_changed_and_reports_the_run_id(world):
         tools.revise_run("naoexiste")
     with pytest.raises(ValueError, match="não existe no grafo"):
         tools.revise_run(first["run_id"], json.dumps([dict(op="remove", node="fantasma")]))
+
+
+def test_confirmation_stops_the_entire_tool_batch(world):
+    inputs = {p.name: {"media": "m-clipe" if p.type == "video" else "m-foto"}
+              for p in world.registry.get("app.openjutsu").inputs if p.required}
+    needs_confirmation = graph(dict(id="gpu", cap="app.openjutsu", inputs=inputs))
+    low_risk = graph(dict(id="cpu", cap="look", inputs={"image": {"media": "m-foto"}}, params={"look": "Preto e branco"}))
+    model = Scripted([{"calls": [call("execute_graph", graph_json=needs_confirmation),
+                                call("execute_graph", graph_json=low_risk)]}])
+    before = len(world.manager.jobs)
+    from types import SimpleNamespace
+    roomy = dag.Env(world.env.base, world.env.out_dir, SimpleNamespace(vram_gb=200), world.env.resolve_media)
+    out = agent.run_agent(model, agent.Toolbox(world.registry, roomy, world.host), "execute os fluxos")
+    assert out["stop"] == "confirmação necessária"
+    assert out["steps"] == 1 and not out["trace"][0]["ok"]
+    assert len(world.manager.jobs) == before
+
+
+@pytest.mark.parametrize("arguments", ['{"incompleto"', "[]", "null", ""])
+def test_provider_refuses_malformed_arguments_instead_of_running_defaults(monkeypatch, arguments):
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+
+    payload = {"choices": [{"message": {"tool_calls": [{"id": "test", "function": {
+        "name": "execute_graph", "arguments": arguments}}]}}]}
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    monkeypatch.setattr(agent.requests, "post", lambda *args, **kwargs: response)
+    monkeypatch.setattr(cf_llm, "reserve_gpu", nullcontext)
+    provider = agent.OpenAICompatProvider(base_url="http://scripted.invalid")
+    with pytest.raises(agent.AgentError, match="resposta de agente inválida"):
+        provider.step("sistema", [], [])

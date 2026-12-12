@@ -122,14 +122,23 @@ def save(fid: str, files: dict[str, str]) -> dict:
     # the scripts are checked through the engine's own loading, so the new version goes live first and is rolled
     # back when they fail
     shutil.rmtree(old, ignore_errors=True)
-    if live.exists():
-        live.rename(old)
-    new.rename(live)
-    if problems := _scripts(fid):
-        shutil.rmtree(live)
-        if old.exists():
+    moved_old = promoted = False
+    try:
+        if live.exists():
+            live.rename(old)
+            moved_old = True
+        new.rename(live)
+        promoted = True
+        if problems := _scripts(fid):
+            raise ValueError("; ".join(problems))
+    except BaseException:
+        if promoted:
+            shutil.rmtree(live, ignore_errors=True)
+        if moved_old:
             old.rename(live)
-        raise ValueError("; ".join(problems))
+        raise
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
     shutil.rmtree(old, ignore_errors=True)
     fmt = formats.load(fid)
     return {"id": fid, "title": fmt["title"], "render_modes": list(fmt["render_modes"]), "files": len(files)}

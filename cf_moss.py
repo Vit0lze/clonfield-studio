@@ -144,17 +144,16 @@ def prepare(session, graph, progress, *, mode, image=None, mask=None):
     require_nodes(session, graph)
     root = Path(os.environ.get("CLONFIELD_COMFY_MODELS", "/content/ComfyUI/models"))
     files = files_for(mode)
-    for index, (folder, path, size, _sha) in enumerate(files):
+    for index, (folder, path, size, sha) in enumerate(files):
         target = root / folder / Path(path).name
-        if not (target.is_file() and target.stat().st_size):
+        downloaded = not (target.exists() or target.is_symlink())
+        if downloaded:
             try:
                 cf_download.fetch_hf(REPO, path, target, revision=REVISION, token=os.environ.get("HF_TOKEN") or None,
                                      progress=(lambda f, desc=None, **_: progress((index + f) / len(files), desc=desc)) if progress else None)
             except cf_download.DownloadError as exc:
                 raise ValueError(str(exc)) from None
-        if abs(target.stat().st_size - size) > max(8_000_000, size // 50):
-            target.unlink(missing_ok=True)
-            raise ValueError(f"{target.name} baixou com tamanho diferente do publicado; removido. Tente de novo.")
+        cf_download.verify_weight(target, size, sha)
     for node in graph.values():
         if node["class_type"] == "LoadImage" and image:
             node["inputs"]["image"] = upload_input(session, image)

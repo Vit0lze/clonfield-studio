@@ -21,6 +21,7 @@ CAPABILITIES = {
     "coverage": ({"image"}, "cobertura de cena planos nove angulos camera plano geral close coverage shots", "low"),
     "flf2v": ({"image"}, "entre dois quadros transicao loop sem emenda quadro final primeiro ultimo first last frame transition seamless loop", "low"),
     "storyboard": (set(), "storyboard roteiro historia planos quadrinhos animatic sequencia cenas story shots", "low"),
+    "chroma": ({"video"}, "chroma chromakey cromakey chroma-key fundo verde azul tela green screen blue screen composição chroma", "low"),
     "removebg": ({"image"}, "remover fundo recortar recorte transparente png sem fundo tirar fundo remove background cutout transparent", "low"),
     "edit": ({"image"}, "editar mudar trocar alterar tirar remover adicionar edit change replace remove add modify", "low"),
     "relight": ({"image"}, "luz iluminacao iluminar sombra relight lighting light shadow", "low"),
@@ -57,6 +58,12 @@ def tokens(text):
     return set(re.findall(r"[a-z0-9]+", text))
 
 
+def missing_media(app_id, needs, media):
+    if app_id == "seedvr2" and "video" in media:
+        return set()
+    return needs - media
+
+
 def local_provider(request, media):
     """Probabilities over every capability. Media kinds are hard evidence, keywords soft evidence."""
     words = tokens(request)
@@ -64,7 +71,7 @@ def local_provider(request, media):
     for app_id, (needs, keywords, _risk) in CAPABILITIES.items():
         hits = len(words & tokens(keywords))
         score = 1.2 * hits
-        if needs and needs <= media:
+        if needs and not missing_media(app_id, needs, media):
             score += 0.8
         elif needs:
             score -= 3.0  # cannot run without that media
@@ -94,8 +101,9 @@ def route(request, media, registry, tier, installed_nodes=None, provider=None):
         if app.blocked_for(tier):
             reasons.append(f"precisa de ~{app.min_vram} GB de VRAM; a placa tem {tier.vram_gb:.0f} GB")
         needs = CAPABILITIES[app_id][0]
-        if needs and not needs <= media:
-            reasons.append("faltam mídias: " + ", ".join(sorted(needs - media)))
+        missing = missing_media(app_id, needs, media)
+        if missing:
+            reasons.append("faltam mídias: " + ("imagem ou vídeo" if app_id == "seedvr2" else ", ".join(sorted(missing))))
         risk = CAPABILITIES[app_id][2]
         ranked.append(dict(app=app_id, title=app.title, probability=round(p, 4),
                            router=dict(available=not reasons, reasons=reasons, risk=risk,
@@ -106,7 +114,7 @@ def route(request, media, registry, tier, installed_nodes=None, provider=None):
 
 
 # What each app hands to the next step (media kinds), used to chain a plan.
-PRODUCES = {"bfs": "image", "scail2": "video", "animate2": "video", "moss": "image", "image3d": "file", "audio": "audio", "faceswap": "image", "outpaint": "image", "restore": "image", "outfit": "image", "clip": "video", "sequence": "video", "text2video": "video", "animate": "video", "openjutsu": "video",
+PRODUCES = {"bfs": "image", "scail2": "video", "animate2": "video", "moss": "image", "image3d": "file", "audio": "audio", "chroma": "video", "faceswap": "image", "outpaint": "image", "restore": "image", "outfit": "image", "clip": "video", "sequence": "video", "text2video": "video", "animate": "video", "openjutsu": "video",
             "board": "image", "compare": "image", "seethrough": "image"}
 
 

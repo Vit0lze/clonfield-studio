@@ -5,6 +5,7 @@ turn stills into a video, build a loop out of a clip, and rewrite each prompt of
 Runners follow the capability contract: run(env, ctx, inputs, params, workdir) -> {output name: artifact}.
 """
 
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -59,7 +60,7 @@ def run_keep_passing(env, ctx, inputs, params, workdir):
 
 # ---------------------------------------------------------------- text
 def run_text_template(env, ctx, inputs, params, workdir):
-    template = str(params.get("template") or "")
+    template = str(params.get("template", "{text}"))
     if "{text}" not in template:
         raise ValueError("O modelo precisa conter {text}, por exemplo «{text}, luz de fim de tarde».")
     text = str(inputs["text"]["value"] if inputs.get("text") else params.get("text", "")).strip()
@@ -117,23 +118,41 @@ def run_slideshow(env, ctx, inputs, params, workdir):
 
 
 def run_video_fx(env, ctx, inputs, params, workdir):
-    import cf_finish
+    import cf_cinema
     source = inputs["video"]["path"]
     op = params.get("op", "boomerang")
     target = Path(workdir) / f"{op}.mp4"
-    cf_finish.video_duration(source)
     tail = ["-an", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)]
-    if op == "boomerang":
-        graph = "[0:v]split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0[v]"
-    elif op == "reverse":
-        graph = "[0:v]reverse[v]"
+    if op in ("boomerang", "reverse"):
+        duration, fps, width, height = cf_cinema.video_motion_clock(source)
+        fps = int(round(fps))
+        count = max(1, round(duration * fps))
+        if duration > 30:
+            raise ValueError("Boomerang e reverso carregam o clipe na memória; use um clipe de até 30 s.")
+        if count * width * height * 4 > cf_cinema.REVERSE_MAX_BYTES:
+            raise ValueError("O clipe excede o limite de memória para reversão; reduza a duração ou resolução.")
+        if op == "boomerang" and count < 3:
+            raise ValueError("Boomerang precisa de pelo menos três quadros; escolha um clipe mais longo.")
+        cfr = f"[0:v]setpts=PTS-STARTPTS,fps={fps},format=yuv420p,tpad=stop_mode=clone:stop={count},trim=end_frame={count},setpts=PTS-STARTPTS[cfr]"
+        if op == "boomerang":
+            graph = cfr + ";" + cf_cinema.pingpong_chain("[cfr]", fps, count, "[v]")
+        else:
+            graph = cfr + ";[cfr]reverse,setpts=PTS-STARTPTS[v]"
     elif op == "speed":
         factor = float(params.get("factor", 2))
-        graph = f"[0:v]setpts=PTS/{factor:g}[v]"
+        if not math.isfinite(factor) or not .25 <= factor <= 8:
+            raise ValueError("Escolha uma velocidade entre 0,25× e 8×.")
+        _, length, last_duration = cf_cinema._stream_clock(source, "v:0", tail=True)
+        if length / factor > 180:
+            raise ValueError("O clipe com a nova velocidade pode ter até 180 s.")
+        ticks = max(1, round(last_duration * 1_000_000 / factor))
+        graph = f"[0:v:0]settb=AVTB,setpts=(PTS-STARTPTS)/{factor:.12g}[v]"
+        # DTS follows display order without B-frames. MP4 then derives each packet's duration
+        # from the next DTS, using the explicit packet duration for the last frame only.
+        tail[-1:-1] = ["-bf", "0", "-fps_mode", "passthrough", "-enc_time_base", "1/1000000",
+                       "-video_track_timescale", "1000000", "-bsf:v", f"setts=duration={ticks}"]
     else:
         raise ValueError("Escolha boomerang, reverse ou speed.")
-    if cf_finish.video_duration(source) > 30 and op in ("boomerang", "reverse"):
-        raise ValueError("Boomerang e reverso carregam o clipe na memória; use um clipe de até 30 s.")
     _ffmpeg(["-i", source, "-filter_complex", graph, "-map", "[v]", *tail])
     return {"video": art("video", target, op)}
 

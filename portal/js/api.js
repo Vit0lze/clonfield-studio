@@ -12,46 +12,65 @@ export function studioOrigin(value) {
 
 const saved = key => { try { return sessionStorage.getItem(key); } catch { return null; } };
 const save = (key, value) => { try { value == null ? sessionStorage.removeItem(key) : sessionStorage.setItem(key, value); } catch { /* private mode */ } };
+const connectionScope = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 
 export const session = {
   origin: saved("cf-origin"), token: saved("cf-token"),
+  scope: saved("cf-connection-scope"),
   get sameOrigin() { return location.pathname.startsWith("/studio"); },
   get ready() { return Boolean(this.token && (this.origin || this.sameOrigin)); },
   base() { return this.sameOrigin ? location.origin : this.origin; },
-  set(origin, token) { this.origin = origin; this.token = token; save("cf-origin", origin); save("cf-token", token); },
-  clear() { this.token = null; save("cf-token", null); }
+  set(origin, token) {
+    const changed = this.origin !== origin || this.token !== token || !this.scope;
+    if (changed) {
+      this.scope = connectionScope();
+      save("cf-connection-scope", this.scope);
+    }
+    this.origin = origin; this.token = token; save("cf-origin", origin); save("cf-token", token);
+    if (changed) store.reset();
+  },
+  clear() { this.token = null; this.scope = null; save("cf-token", null); save("cf-connection-scope", null); store.reset(); }
 };
+// Upgrade an already authenticated tab without importing unscoped legacy data.
+if (session.token && !session.scope) { session.scope = connectionScope(); save("cf-connection-scope", session.scope); }
 
-export class ApiError extends Error { constructor(message, status) { super(message); this.status = status; } }
+export class ApiError extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.needsConfirmation = body?.needs_confirmation === true;
+    this.needsAssetConfirmation = body?.needs_asset_confirmation === true;
+  }
+}
 export const events = new EventTarget();
 
-async function request(path, options = {}, secret = session.token) {
+async function request(path, options = {}, secret = session.token, base = session.base()) {
+  const scope = session.scope;
   const headers = new Headers(options.headers);
   if (secret) headers.set("Authorization", `Bearer ${secret}`);
   let response;
   try {
-    response = await fetch(new URL(path, session.base()), { ...options, headers, credentials: "omit" });
+    response = await fetch(new URL(path, base), { ...options, headers, credentials: "omit" });
   } catch (error) {
     if (error.name === "AbortError") throw error;
     events.dispatchEvent(new CustomEvent("offline"));
     throw new ApiError("Sem conexão com o Colab. Confira se a célula do Studio continua rodando.", 0);
   }
   events.dispatchEvent(new CustomEvent("online"));
-  if (response.status === 401 && secret === session.token) {
+  if (response.status === 401 && scope === session.scope && secret === session.token && base === session.base()) {
     session.clear();
     events.dispatchEvent(new CustomEvent("unauthorized"));
   }
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new ApiError(typeof body.detail === "string" ? body.detail : `O Studio respondeu HTTP ${response.status}.`, response.status);
+    throw new ApiError(typeof body?.detail === "string" ? body.detail : `O Studio respondeu HTTP ${response.status}.`, response.status, body);
   }
   return response;
 }
 
 export const api = {
   async connect(origin, password) {
-    if (origin) session.origin = origin;
-    const response = await request("/clonfield/connect", { method: "POST" }, password);
+    const response = await request("/clonfield/connect", { method: "POST" }, password, session.sameOrigin ? location.origin : origin);
     const { token } = await response.json();
     if (typeof token !== "string") throw new ApiError("Atualize e reinicie a sessão do ClonField no Colab.", 0);
     session.set(session.sameOrigin ? null : origin, token);
@@ -84,7 +103,7 @@ export const api = {
 
   // Follow one job over SSE. The server keeps the job when the page reloads or the tunnel drops,
   // so a silent stream is reopened instead of waited on forever.
-  follow(jobId, onUpdate, onLink) {
+  follow(jobId, onUpdate, onLink, onUnavailable) {
     let stopped = false, controller = null, attempt = 0;
     const loop = async () => {
       while (!stopped) {
@@ -115,7 +134,11 @@ export const api = {
             }
           }
         } catch (error) {
-          if (error.status === 404) { stopped = true; return; }
+          if (error.status === 401 || error.status === 404) {
+            stopped = true;
+            onUnavailable?.(error);
+            return;
+          }
         } finally { clearTimeout(timer); }
         if (stopped) return;
         onLink?.(false);
@@ -129,16 +152,21 @@ export const api = {
 
 // state shared by views
 export const store = {
-  system: null, apps: null, jobs: [],
-  async loadApps() { return this.apps ||= await api.get("/apps"); },
-  async refreshJobs() { this.jobs = await api.get("/jobs?limit=80"); events.dispatchEvent(new CustomEvent("jobs")); return this.jobs; },
-  prefill(value) { save("cf-prefill", JSON.stringify(value)); },
+  system: null, apps: null, models: null, jobs: [], generation: 0,
+  reset() { this.generation++; this.system = null; this.apps = null; this.models = null; this.jobs = []; events.dispatchEvent(new CustomEvent("jobs")); },
+  async loadApps() { if (this.apps) return this.apps; const generation = this.generation, apps = await api.get("/apps"); if (generation === this.generation) this.apps = apps; return apps; },
+  async loadModels() { if (this.models) return this.models; const generation = this.generation, models = await api.get("/models"); if (generation === this.generation) this.models = models; return models; },
+  async refreshJobs() { const generation = this.generation, jobs = await api.get("/jobs?limit=80"); if (generation === this.generation) { this.jobs = jobs; events.dispatchEvent(new CustomEvent("jobs")); } return jobs; },
+  // Opaque per-connection namespace, stable across reloads in this tab; never exposes the token.
+  storageKey(key) { return session.scope ? `cf-scope-${session.scope}-${key}` : null; },
+  prefill(value) { const key = this.storageKey("prefill"); if (key) save(key, JSON.stringify(value)); },
   takePrefill(app) {
     try {
-      const data = JSON.parse(saved("cf-prefill") || "null");
-      if (data && data.app === app) { save("cf-prefill", null); return data.values || {}; }
+      const key = this.storageKey("prefill");
+      const data = key && JSON.parse(saved(key) || "null");
+      if (data && data.app === app) { save(key, null); return data.values || {}; }
     } catch { /* ignore */ }
     return {};
   },
-  lastJob(app, id) { return id === undefined ? saved(`cf-last-${app}`) : save(`cf-last-${app}`, id); }
+  lastJob(app, id) { const key = this.storageKey(`last-${app}`); if (key) return id === undefined ? saved(key) : save(key, id); return null; }
 };

@@ -58,7 +58,7 @@ def run(ep: Episode, profile: dict) -> None:
         if not wav.exists():
             continue
         script = text.display(text.prepare(beat.get("vo", ""), ep.language)).split()
-        key = digest(wav, script)
+        key = digest(wav, script, ep.language, profile["providers"]["stt"], profile["stt_model"])
         if fresh(out, key) and (d / f"{i:02d}.match.json").exists():
             continue
         heard = stt.words(profile["providers"]["stt"], wav, ep.language, profile["stt_model"])

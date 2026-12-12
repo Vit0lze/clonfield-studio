@@ -104,14 +104,14 @@ class Control:
             interrupt(self.prompt_id)
 
 
-def interrupt(prompt_id=None):
+def interrupt(prompt_id=None, server=None):
     """Stop the running prompt and drop it from the pending queue. Safe to call when nothing runs."""
     try:
         with requests.Session() as session:
             session.trust_env = False
-            session.post(f"{SERVER}/interrupt", json={"prompt_id": prompt_id} if prompt_id else {}, timeout=5)
+            session.post(f"{server or SERVER}/interrupt", json={"prompt_id": prompt_id} if prompt_id else {}, timeout=5)
             if prompt_id:
-                session.post(f"{SERVER}/queue", json={"delete": [prompt_id]}, timeout=5)
+                session.post(f"{server or SERVER}/queue", json={"delete": [prompt_id]}, timeout=5)
     except requests.RequestException:
         pass
 
@@ -198,11 +198,15 @@ def wait_events(socket, duration, prompt_id, graph, progress):
     return seen
 
 
+class CollectionCancelled(Exception):
+    pass
+
+
 class Stalled(RuntimeError):
     pass
 
 
-def collect(session, folder, job, timeout, progress=None, socket=None, graph=None, control=None, stall=900):
+def collect(session, folder, job, timeout, progress=None, socket=None, graph=None, control=None, stall=900, stop_on_timeout=True):
     """Wait for the prompt, reporting queue position, and stop early when the worker is gone, the prompt
     vanished, the user cancelled, or nothing has moved for `stall` seconds while it runs."""
     start = time.monotonic()
@@ -272,12 +276,19 @@ def collect(session, folder, job, timeout, progress=None, socket=None, graph=Non
                 raise Stalled(f"Sem progresso há {stall // 60} min; o job foi interrompido. "
                               "Reduza a resolução ou use um modelo mais leve.")
         else:
-            raise TimeoutError("O resultado ainda está no worker. Use Retomar coleta.")
+            if stop_on_timeout:
+                interrupt(job["prompt_id"])
+                raise Stalled("Tempo limite atingido; interrompendo este prompt no ComfyUI.")
+            job.update(status="aguardando_coleta", message="O resultado ainda está no worker. Tente retomar a coleta mais tarde.")
+            persist(folder, job)
+            return job
         status = history.get("status") or {}
         if status.get("status_str") == "error":
             raise WorkerError(status.get("messages") or [])
         say(0.9, desc="Recebendo os arquivos do ComfyUI")
         for name, subfolder, kind in dict.fromkeys(media_entries(history)):
+            if control is not None and control.cancelled:
+                raise CollectionCancelled()
             key = hashlib.sha256(json.dumps([name, subfolder, kind]).encode()).hexdigest()[:16]
             dest = folder / (key + Path(name).suffix.lower())
             if not dest.is_file():
@@ -289,6 +300,8 @@ def collect(session, folder, job, timeout, progress=None, socket=None, graph=Non
                         media.raise_for_status()
                         with partial.open("wb") as handle:
                             for chunk in media.iter_content(1024 * 1024):
+                                if control is not None and control.cancelled:
+                                    raise CollectionCancelled()
                                 handle.write(chunk)
                     if not partial.stat().st_size:
                         raise ValueError(f"O worker devolveu um arquivo vazio: {name}")
@@ -298,6 +311,8 @@ def collect(session, folder, job, timeout, progress=None, socket=None, graph=Non
             if dest.name not in job["results"]:
                 job["results"].append(dest.name)
                 persist(folder, job)
+    except CollectionCancelled:
+        job.update(status="cancelado", message="Coleta cancelada por você.")
     except WorkerError as exc:
         interrupted = "interrupt" in str(exc).lower()
         job.update(status="cancelado" if interrupted and control is not None and control.cancelled else "falhou",
@@ -346,6 +361,7 @@ def _run(graph, output_dir, progress, files, prepare, title, control, family, st
     with requests.Session() as session, ExitStack() as connections:
         session.trust_env = False
         socket = None
+        origin = None
         try:
             say = lambda text: progress(0.01, desc=text)  # noqa: E731
             if not cf_worker.ensure_up(SERVER, progress=say):  # a dead worker is started again; a live one is remembered
@@ -372,12 +388,20 @@ def _run(graph, output_dir, progress, files, prepare, title, control, family, st
             progress(0.17, desc="Enviando o grafo ao ComfyUI")
             job["status"] = "enviando"
             persist(folder, job)
+            origin = cf_worker.process_identity(SERVER)
             response = session.post(f"{SERVER}/prompt", json=payload, timeout=25)
             if not response.ok:
-                job.update(status="falhou", message=response.text[:1600])
+                if response.status_code not in (400, 422):
+                    cf_worker.quarantine_unknown(SERVER, origin if origin and cf_worker.process_identity(SERVER) == origin else None)
+                    job.update(status="envio_indeterminado", message="O envio não foi confirmado. Reinicie o worker local antes de outro job.")
+                else:
+                    job.update(status="falhou", message=response.text[:1600])
                 persist(folder, job)
                 return job
-            job.update(status="enviado", prompt_id=response.json()["prompt_id"])
+            prompt_id = response.json()["prompt_id"]
+            if not isinstance(prompt_id, str) or not prompt_id:
+                raise ValueError("O worker não informou um prompt_id válido.")
+            job.update(status="enviado", prompt_id=prompt_id)
             if control is not None:
                 control.prompt_id = job["prompt_id"]
         except cf_worker.WorkerUnavailable as exc:
@@ -386,14 +410,34 @@ def _run(graph, output_dir, progress, files, prepare, title, control, family, st
             return job
         except (requests.RequestException, OSError, ValueError, KeyError) as exc:
             if job["status"] == "enviando":
-                job.update(status="envio_indeterminado", message=f"{exc}. Verifique a fila no ComfyUI.")
+                cf_worker.quarantine_unknown(SERVER, origin if origin and cf_worker.process_identity(SERVER) == origin else None)
+                job.update(status="envio_indeterminado", message=f"{exc}. Reinicie o worker local antes de outro job.")
             else:
                 job.update(status="falhou", message=str(exc))
             persist(folder, job)
             return job
         persist(folder, job)
-        progress(0.2, desc=f"Aguardando ComfyUI · {job['prompt_id']}")
-        return collect(session, folder, job, 3600, progress, socket, graph, control, stall)
+        try:
+            progress(0.2, desc=f"Aguardando ComfyUI · {job['prompt_id']}")
+            return collect(session, folder, job, 3600, progress, socket, graph, control, stall)
+        finally:
+            # The lock is still ours. Block every future worker/LLM owner until a valid
+            # queue proves this prompt has left both running and pending lists.
+            settle_prompt(SERVER, job["prompt_id"], stop=job.get("status") != "concluído")
+
+
+def settle_prompt(url, prompt_id, stop=False):
+    """Under cf_worker.hold(), quarantine until a valid queue confirms this prompt is gone."""
+    import cf_worker
+    if stop:
+        # The request is addressed to the configured worker and this specific prompt only.
+        interrupt(prompt_id, server=url)
+    cf_worker.quarantine(url, prompt_id)
+    for _ in range(5):
+        if cf_worker._clear_quarantine_if_safe():
+            return True
+        time.sleep(1)
+    return False
 
 
 def recent(output_dir):
@@ -416,5 +460,5 @@ def reopen(output_dir, job_id):
     if job.get("prompt_id") and job["status"] in ("enviado", "aguardando_coleta"):
         with requests.Session() as session:
             session.trust_env = False
-            return collect(session, folder, job, 4)
+            return collect(session, folder, job, 4, stop_on_timeout=False)
     return job

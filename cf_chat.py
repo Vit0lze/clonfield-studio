@@ -15,6 +15,7 @@ from pathlib import Path
 MAX_MESSAGES = 400
 MAX_MEDIA = 200
 _lock = threading.Lock()
+_edit_lock = threading.RLock()
 
 
 class Missing(Exception):
@@ -75,7 +76,8 @@ def listing(base):
 
 
 def delete(base, ident):
-    path_of(base, ident).unlink(missing_ok=True)
+    with _edit_lock:
+        path_of(base, ident).unlink(missing_ok=True)
 
 
 def add_media(session, items, origin, **extra):
@@ -146,19 +148,16 @@ def build_params(app, fields, text, session):
 
 
 # ---------------------------------------------------------------- atomic edits (a background writer and requests share files)
-_edit_lock = threading.RLock()
-
-
 def update(base, ident, change):
-    """Load, apply `change(session)` and save under one lock. Returns False if the conversation no longer exists."""
+    """Load, edit and persist atomically; return the saved snapshot, or None if deleted."""
     with _edit_lock:
         try:
             session = load(base, ident)
         except KeyError:
-            return False
+            return None
         change(session)
         save(base, session)
-        return True
+        return session
 
 
 def history_for_llm(session, limit=8):

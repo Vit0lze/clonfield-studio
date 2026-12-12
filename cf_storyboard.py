@@ -53,6 +53,39 @@ def parse_plan(text, count, cast_names=()):
     return out
 
 
+def validate_plan(value, cast_names=()):
+    """Validate an editable plan without silently truncating or repairing user edits."""
+    import json
+    import cf_cast
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            raise ValueError("O plano precisa ser um JSON válido com a lista shots.") from None
+    if not isinstance(value, dict) or set(value) != {"shots"} or not isinstance(value["shots"], list):
+        raise ValueError("O plano precisa conter apenas a lista shots.")
+    shots = value["shots"]
+    if not MIN_SHOTS <= len(shots) <= MAX_SHOTS:
+        raise ValueError(f"O plano precisa ter de {MIN_SHOTS} a {MAX_SHOTS} planos.")
+    names = {name.casefold() for name in cast_names}
+    out = []
+    for index, shot in enumerate(shots, 1):
+        if not isinstance(shot, dict) or set(shot) != {"title", "prompt", "framing"}:
+            raise ValueError(f"Plano {index}: use title, prompt e framing.")
+        title, prompt, framing = shot["title"], shot["prompt"], shot["framing"]
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 40:
+            raise ValueError(f"Plano {index}: título obrigatório com até 40 caracteres.")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt.strip()) > 600:
+            raise ValueError(f"Plano {index}: prompt obrigatório com até 600 caracteres.")
+        if framing is not None and (not isinstance(framing, str) or framing not in FRAMINGS):
+            raise ValueError(f"Plano {index}: enquadramento inválido.")
+        missing = [name for name in cf_cast.mentions(prompt) if name.casefold() not in names]
+        if missing:
+            raise ValueError(f"Plano {index}: @{missing[0]} não está no Elenco.")
+        out.append(dict(title=title.strip(), prompt=prompt.strip(), framing=framing))
+    return {"shots": out}
+
+
 def plan(story, count, cast_names=(), generate=None):
     if not (story or "").strip():
         raise ValueError("Conte a história em poucas frases.")

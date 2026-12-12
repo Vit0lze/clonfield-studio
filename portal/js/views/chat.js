@@ -72,7 +72,7 @@ export async function chatView(navigate, sessionId) {
   function paintHead() {
     clear(head);
     const count = session.media.length;
-    const title = h("h2", { class: "chat-title", tabindex: "0", title: "Clique para renomear", onclick: () => rename(title) }, session.title);
+    const title = h("button", { type: "button", class: "chat-title", title: "Renomear conversa", "aria-label": `Renomear conversa ${session.title}`, onclick: () => rename(title) }, session.title);
     head.append(title, h("div", { class: "chat-head-actions" },
       llm.available ? h("span", { class: "tip", tabindex: "0", role: "img", title: `Modelo local (${llm.model}), rodando no seu Colab. Nada do que você escreve ou anexa sai do seu ambiente.`,
         "aria-label": "Respostas escritas por um modelo local" }, "i") : null,
@@ -108,8 +108,13 @@ export async function chatView(navigate, sessionId) {
     if (m.kind === "video") return h("video", { class: `thumb ${size}`, src: api.url(m.url), controls: true, muted: true, preload: "metadata" });
     return h("span", { class: `thumb ${size} file` }, m.name);
   };
-  const stepRun = (index, step) => {
-    const job = session.messages.slice(index + 1).find(m => m.role === "job" && m.app === step.app);
+  const stepRun = (index, step, stepIndex) => {
+    const planId = session.messages[index].id;
+    const linked = session.messages.findLast(m => m.role === "job" && m.plan_id === planId && m.step_index === stepIndex);
+    const after = session.messages.slice(index + 1);
+    const nextPlan = after.findIndex(m => m.role === "assistant" && m.plan);
+    const legacy = (nextPlan < 0 ? after : after.slice(0, nextPlan)).find(m => m.role === "job" && !m.plan_id && m.app === step.app);
+    const job = linked || legacy;
     return job ? { ...job, status: snaps.get(job.job)?.status || "enviado" } : null;
   };
 
@@ -122,10 +127,10 @@ export async function chatView(navigate, sessionId) {
 
     const strong = plan.steps.filter((s, i) => i === 0 || (s.probability ?? 1) >= WEAK);
     const weak = plan.steps.filter(s => !strong.includes(s));
-    const nextIndex = strong.findIndex(s => !stepRun(index, s) && !s.missing?.length);
+    const nextIndex = strong.findIndex(s => !stepRun(index, s, plan.steps.indexOf(s)) && !s.missing?.length);
 
     const row = (step, i, primary) => {
-      const ran = stepRun(index, step);
+      const ran = stepRun(index, step, i);
       const blocked = step.missing?.length && !ran;
       const waits = blocked && i > 0;
       return h("li", { class: `step${ran ? " done" : ""}${blocked && !waits ? " blocked" : ""}` },
@@ -136,7 +141,7 @@ export async function chatView(navigate, sessionId) {
             : step.probability != null ? `${Math.round(step.probability * 100)}% de certeza` : "")),
         h("div", { class: "step-actions" },
           ran ? null : h("button", { class: `btn sm${primary ? " primary" : ""}`, type: "button", disabled: blocked && !waits, title: blocked && !waits ? `Falta ${step.missing.join(", ")}` : "",
-            onclick: e => run(promptBox.value, step, e.currentTarget) }, "Executar"),
+            onclick: e => run(promptBox.value, step, message.id, i, e.currentTarget) }, "Executar"),
           h("a", { class: "step-open", href: `#/apps/${step.app}`, title: "Abrir no app com este prompt", onclick: () => store.prefill({ app: step.app, values: { prompt: promptBox.value } }) }, icon("external", "sm"))));
     };
 
@@ -272,7 +277,7 @@ export async function chatView(navigate, sessionId) {
       const item = { name: file.name, pending: true, progress: 0 };
       pending.push(item); paintChips();
       try { Object.assign(item, await api.upload(file, p => { item.progress = p; paintChips(); }), { pending: false }); }
-      catch (error) { pending.splice(pending.indexOf(item), 1); toast(error.message, "err"); }
+      catch (error) { const index = pending.indexOf(item); if (index >= 0) pending.splice(index, 1); toast(error.message, "err"); }
       paintChips();
     }
     picker.value = "";
@@ -296,10 +301,10 @@ export async function chatView(navigate, sessionId) {
     } catch (error) { toast(error.message, "err"); }
     finally { sending = false; sendButton.disabled = false; input.focus(); }
   }
-  async function run(text, step, button) {
+  async function run(text, step, planId, stepIndex, button) {
     button.disabled = true;
     try {
-      await api.post(`/sessions/${session.id}/run`, { app: step.app, text });
+      await api.post(`/sessions/${session.id}/run`, { app: step.app, text, plan_id: planId, step_index: stepIndex });
       session = await api.get(`/sessions/${session.id}`);
       store.refreshJobs().catch(() => {});
       paintAll();

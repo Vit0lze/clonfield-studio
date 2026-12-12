@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from factory import stages
 from factory.core import DATA, ROOT, Episode, formats
 from factory.music import library
 from factory.stages.transitions import FRAMES_PER_PAIR
-from factory.voice import audio, fit
+from factory.voice import audio, fit, text
 
 FPS = 30
 MORPH_SECONDS = 1.5
@@ -46,7 +47,7 @@ def timeline(ep: Episode) -> dict:
         n = f"{i:02d}"
         voice = pub / "voice" / f"{n}.wav"
         words = pub / "voice" / f"{n}.words.json"
-        has_voice = ep.beats.get("voice") and voice.exists()
+        has_voice = bool(ep.beats.get("voice") and text.display(text.clean(beat.get("vo", ""))) and voice.exists())
         length = fit.beat_length(beat["seconds"], audio.duration(voice) if has_voice else None)
         item = {
             **{k: v for k, v in beat.items() if k not in ("vo", "seconds")},
@@ -73,17 +74,55 @@ def timeline(ep: Episode) -> dict:
     }
 
 
-def run(ep: Episode, profile: dict) -> None:
+def _render_process(command, env, check):
+    """Wait for Remotion and terminate its process group if the job is cancelled."""
+    if check is not None:
+        check()
+    proc = subprocess.Popen(command, cwd=RENDER, env=env, start_new_session=True)
+    try:
+        while True:
+            if check is not None:
+                check()
+            try:
+                code = proc.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if check is not None:
+            check()
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # npx can exit while Chromium still has processes in this group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        raise
+
+
+def run(ep: Episode, profile: dict, check=None) -> None:
     tl = timeline(ep)
     props = ep.work() / "timeline.json"
     props.write_text(json.dumps({"timeline": tl}, ensure_ascii=False, indent=1), encoding="utf-8")
     out = ep.dir / "out" / f"{ep.slug}.mp4"
     out.parent.mkdir(exist_ok=True)
     raw = out.with_name(f"{ep.slug}.raw.mp4")
+    mixed = out.with_name(f"{ep.slug}.mix.mp4")
+    final = out.with_name(f"{ep.slug}.final.mp4")
     npx = shutil.which("npx") or "npx"  # npx.cmd on Windows
     templates = gather_template(ep)
-    subprocess.run(
-        [
+    command = [
             npx,
             "remotion",
             "render",
@@ -96,28 +135,34 @@ def run(ep: Episode, profile: dict) -> None:
             "--timeout=120000",
             "--log=error",
             f"--concurrency={os.environ.get('CF_RENDER_CONCURRENCY', '1')}",
-        ],
-        cwd=RENDER,
-        env={**os.environ, "CF_FORMATS": str(templates)},
-        check=True,
-    )
-    shutil.rmtree(templates, ignore_errors=True)
-    mood = " ".join(
-        str(ep.beats.get(k, ""))
-        for k in ("title", *formats.keys(ep.format, tl["mode"], "script", "translate"), "style")
-    )
-    track = library.pick(ep.beats.get("music"), mood)
-    mixed = raw
-    if track:
-        mixed = out.with_name(f"{ep.slug}.mix.mp4")
-        audio.mix_music(raw, library.DIR / track["file"], mixed, tl["duration"])
-    if audio.has_audio(mixed):
-        level = audio.loudness(mixed, out)
-    else:  # silent video and no music track: nothing to normalise (upstream ran loudnorm on a missing stream and crashed)
-        shutil.copyfile(mixed, out)
-        level = {"before": float("-inf"), "after": float("-inf")}
-    for tmp in {raw, mixed}:
-        tmp.unlink()
+        ]
+    try:
+        _render_process(command, {**os.environ, "CF_FORMATS": str(templates)}, check)
+        mood = " ".join(
+            str(ep.beats.get(k, ""))
+            for k in ("title", *formats.keys(ep.format, tl["mode"], "script", "translate"), "style")
+        )
+        track = library.pick(ep.beats.get("music"), mood)
+        source = raw
+        if check is not None:
+            check()
+        if track:
+            audio.mix_music(raw, library.DIR / track["file"], mixed, tl["duration"])
+            source = mixed
+        if check is not None:
+            check()
+        if audio.has_audio(source):
+            level = audio.loudness(source, final)
+        else:  # silent video and no music track: nothing to normalise
+            shutil.copyfile(source, final)
+            level = {"before": float("-inf"), "after": float("-inf")}
+        if check is not None:
+            check()
+        final.replace(out)
+    finally:
+        for tmp in (raw, mixed, final):
+            tmp.unlink(missing_ok=True)
+        shutil.rmtree(templates, ignore_errors=True)
     (ep.dir / "out" / "music.json").write_text(json.dumps(track, ensure_ascii=False), encoding="utf-8")
     print(
         f"render: {out} ({tl['duration']:.1f}s, music {track['id'] if track else 'none'}, "

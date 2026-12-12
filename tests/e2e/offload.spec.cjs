@@ -12,11 +12,10 @@ for (const id of ["scail2", "animate2"]) {
   });
 }
 
-test("openjutsu (classe de 96 GB): também roda com offload, com aviso, nunca bloqueado", async ({ page }) => {
+test("openjutsu informa que a placa de 15 GB fica abaixo do mínimo", async ({ page }) => {
   await open(page, "#/apps/openjutsu");
   await settle(page);
-  await expect(page.locator(".advice").filter({ hasText: "mais lento" })).toBeVisible();
-  await expect(page.locator(".advice").filter({ hasText: "Precisa de uma placa" })).toHaveCount(0);
+  await expect(page.locator(".advice").filter({ hasText: "Precisa de uma placa" })).toBeVisible();
 });
 
 test("vídeo: o interruptor Rápido (LightX2V 4 passos) vai no pedido", async ({ page }) => {

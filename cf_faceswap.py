@@ -11,7 +11,11 @@ people whose faces are used. This is a tool for consenting use; the confirmation
 
 import os
 import re
+import queue
+import threading
+import time
 import subprocess
+import tempfile
 from pathlib import Path
 
 REPO = "https://github.com/facefusion/facefusion"
@@ -82,25 +86,54 @@ def run(path, sources, target, output, check=lambda: None, on_line=lambda line: 
     if not installed(path):
         raise ValueError("O FaceFusion não está instalado. Rode prepare_ff.py (célula do Colab) ou defina CLONFIELD_FACEFUSION_DIR.")
     kind_of(target)
-    work = Path(output).parent / ".facefusion"
-    work.mkdir(parents=True, exist_ok=True)
+    parent = Path(output).parent
+    parent.mkdir(parents=True, exist_ok=True)
+    # FaceFusion derives intermediate names from the target basename and clears them;
+    # give each invocation its own roots so concurrent jobs cannot clear each other.
+    with tempfile.TemporaryDirectory(prefix=".facefusion-", dir=parent) as owned:
+        return _run_owned(path, sources, target, output, Path(owned), check, on_line, timeout, options)
+
+
+def _run_owned(path, sources, target, output, work, check, on_line, timeout, options):
     args = command(path, sources, target, output, temp=work / "tmp", jobs=work / "jobs", **options)
     process = subprocess.Popen(args, cwd=str(Path(path) / "src"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     tail = []
+    lines = queue.Queue()
+
+    def read_output():
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
     try:
-        for line in process.stdout:
+        while True:
+            check()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(args, timeout)
+            try:
+                line = lines.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                continue
+            if line is None:
+                break
             line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
             if line:
                 tail = (tail + [line])[-12:]
                 on_line(line)
-            check()
-        process.wait(timeout=timeout)
+        process.wait(timeout=max(0.01, deadline - time.monotonic()))
     except BaseException:
         process.terminate()
         try:
             process.wait(timeout=15)
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait()
         raise
     finally:
         if process.stdout:

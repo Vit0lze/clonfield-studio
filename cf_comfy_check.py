@@ -12,15 +12,17 @@ import requests
 
 
 def _cancel(url, prompt_id):
-    requests.post(f"{url}/interrupt", timeout=10)
-    requests.post(f"{url}/queue", json={"clear": True, "delete": [prompt_id]}, timeout=10)
+    if not prompt_id:
+        raise ValueError("O ComfyUI aceitou o grafo sem informar o prompt_id; não é seguro cancelar outro job.")
+    requests.post(f"{url}/interrupt", json={"prompt_id": prompt_id}, timeout=10)
+    requests.post(f"{url}/queue", json={"delete": [prompt_id]}, timeout=10)
 
 
 def _errors(body):
     out = []
     err = body.get("error") or {}
     if err and not body.get("node_errors"):
-        out.append(dict(node=None, type=err.get("type"), message=err.get("message"), details=err.get("details")))
+        out.append(dict(node=None, type=err.get("type"), message=err.get("message"), details=err.get("details"), extra=err.get("extra_info") or {}))
     for node, info in (body.get("node_errors") or {}).items():
         for e in info.get("errors", []):
             out.append(dict(node=node, class_type=info.get("class_type"), type=e.get("type"), message=e.get("message"), details=e.get("details"), extra=e.get("extra_info") or {}))
@@ -52,10 +54,10 @@ def validate(graph, url, models_dir=None, input_dir=None, image=None, video=None
                         if folder != "custom_nodes":
                             (Path(models_dir) / folder / Path(name).name).touch()
                 fixable = True
-        if input_dir and image:
+        if input_dir and (image or video):
             for e in errors:
                 text = f"{e['message']} {e['details']}"
-                if e["type"] == "custom_validation_failed" and "Invalid image file" in text:
+                if image and e["type"] == "custom_validation_failed" and "Invalid image file" in text:
                     name = text.rsplit("Invalid image file:", 1)[1].strip()
                     shutil.copyfile(image, Path(input_dir) / name)
                     fixable = True

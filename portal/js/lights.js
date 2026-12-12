@@ -20,6 +20,7 @@ export function lightEditor({ lights, getImage, onChange, max = MAX }) {
   const glows = h("div", { class: "lglows" });
   const orbs = h("div", { class: "lorbs" });
   const surface = h("div", { class: "lsurface" }, img, glows, orbs);
+  img.addEventListener("load", () => { if (img.naturalHeight) surface.style.setProperty("--image-width", `${420 * img.naturalWidth / img.naturalHeight}px`); });
   const stage = h("div", { class: "lstage" }, empty, surface);
   const inspector = h("div", { class: "linspect" });
   const list = h("div", { class: "llist", role: "tablist" });
@@ -151,7 +152,7 @@ export function lightEditor({ lights, getImage, onChange, max = MAX }) {
     const src = getImage();
     empty.hidden = !!src;
     surface.hidden = !src;
-    if (src && img.getAttribute("src") !== src) img.setAttribute("src", src);
+    if (src && img.getAttribute("src") !== src) { surface.style.removeProperty("--image-width"); img.setAttribute("src", src); }
     if (!src) img.removeAttribute("src");
   }
 

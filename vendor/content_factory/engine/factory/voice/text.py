@@ -55,7 +55,9 @@ def chunks(line: str) -> list[tuple[str, float]]:
             merged[-1] = (merged[-1][0], merged[-1][1] + pause)
         elif text or not merged:
             merged.append((text, pause))
-    return [(t, p) for t, p in merged if t]
+    # Keep a leading silence as an empty chunk; synthesis writes it without
+    # asking the speech engine to speak an empty string.
+    return merged if any(t for t, _ in merged) else []
 
 
 def prepare(line: str, language: str) -> str:

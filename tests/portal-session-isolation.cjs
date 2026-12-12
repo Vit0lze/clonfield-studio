@@ -1,0 +1,40 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { webcrypto } = require('node:crypto');
+
+const data = new Map();
+global.sessionStorage = { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, String(v)), removeItem: k => data.delete(k) };
+global.location = { pathname: '/portal', origin: 'https://portal.example' };
+global.crypto = webcrypto;
+global.CustomEvent = class CustomEvent extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
+
+(async () => {
+  const source = fs.readFileSync('portal/js/api.js', 'utf8');
+  const moduleURL = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+  const { api, session, store } = await import(moduleURL);
+  session.set('http://localhost:1111', 'a');
+  const first = store.storageKey('reframe-job');
+  store.prefill({ app: 'edit', values: { image: ['first'] } });
+  store.lastJob('edit', 'job-first');
+  session.set('http://localhost:1111', 'a');
+  assert.equal(store.storageKey('reframe-job'), first);
+  assert.equal(store.lastJob('edit'), 'job-first');
+  const reloaded = await import(`${moduleURL}#reload`);
+  assert.equal(reloaded.store.storageKey('reframe-job'), first);
+  assert.equal(reloaded.store.lastJob('edit'), 'job-first');
+  let respond;
+  global.fetch = () => new Promise(resolve => { respond = resolve; });
+  const oldRequest = assert.rejects(api.get('/jobs'), error => error.status === 401);
+  session.set('http://localhost:2222', 'a');
+  respond(new Response('{}', { status: 401 }));
+  await oldRequest;
+  assert.equal(session.ready, true);
+  assert.notEqual(store.storageKey('reframe-job'), first);
+  assert.equal(store.lastJob('edit'), null);
+  assert.deepEqual(store.takePrefill('edit'), {});
+  store.lastJob('edit', 'job-second');
+  session.clear();
+  session.set('http://localhost:2222', 'a');
+  assert.equal(store.lastJob('edit'), null);
+  console.log('Connection state isolation OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });

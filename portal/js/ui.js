@@ -5,6 +5,14 @@ export function h(tag, props, ...kids) {
     if (value == null || value === false) continue;
     if (key === "class") el.className = value;
     else if (key === "style" && typeof value === "object") for (const [k, v] of Object.entries(value)) k.startsWith("--") ? el.style.setProperty(k, v) : (el.style[k] = v);
+    else if (key === "style" && typeof value === "string") {
+      for (const declaration of value.split(";")) {
+        const colon = declaration.indexOf(":");
+        if (colon < 0) continue;
+        const name = declaration.slice(0, colon).trim(), content = declaration.slice(colon + 1).trim();
+        if (/^(left|width|height|top|opacity)$/.test(name) && /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:%|px)?$/.test(content)) el.style.setProperty(name, content);
+      }
+    }
     else if (key.startsWith("on")) el.addEventListener(key.slice(2).toLowerCase(), value);
     else if (key === "value" || key === "checked" || key === "disabled" || key === "hidden") el[key] = value;
     else el.setAttribute(key, value === true ? "" : value);
@@ -255,9 +263,9 @@ export function dropdown(options, value, onChange, { label = "", footer = null }
   const root = h("div", { class: "dd" }, button);
   let pop = null, active = -1;
 
-  const row = o => [o.ratio ? ratioGlyph(o.ratio) : null, o.thumb ? h("span", { class: "dd-thumb" }, o.thumb()) : null, h("span", { class: "dd-text" }, h("b", null, o.star ? star() : null, o.label), o.hint ? h("small", null, o.hint) : null),
-    o.badge ? h("span", { class: `dd-badge ${o.installed === false ? "off" : ""}` }, o.badge) : null, o.fav ? o.fav() : null];
-  const paintFace = () => { clear(face); face.append(...row(current()).filter(Boolean)); };
+  const row = (o, favorite = true) => [o.ratio ? ratioGlyph(o.ratio) : null, o.thumb ? h("span", { class: "dd-thumb" }, o.thumb()) : null, h("span", { class: "dd-text" }, h("b", null, o.star ? star() : null, o.label), o.hint ? h("small", null, o.hint) : null),
+    o.badge ? h("span", { class: `dd-badge ${o.installed === false ? "off" : ""}` }, o.badge) : null, favorite && o.fav ? o.fav() : null];
+  const paintFace = () => { clear(face); face.append(...row(current(), false).filter(Boolean)); };
 
   function close(focus = true) {
     if (!pop) return;
@@ -287,7 +295,7 @@ export function dropdown(options, value, onChange, { label = "", footer = null }
     let lastGroup = null;
     options.forEach((o, i) => {
       if (o.group && o.group !== lastGroup) { pop.append(h("div", { class: "dd-group", role: "presentation" }, o.group)); lastGroup = o.group; }
-      pop.append(h("button", { type: "button", class: `dd-opt${o.value === value ? " sel" : ""}`, role: "option", "aria-selected": String(o.value === value), disabled: o.disabled, title: o.reason || "",
+      pop.append(h("div", { class: `dd-opt${o.value === value ? " sel" : ""}`, role: "option", "aria-selected": String(o.value === value), "aria-disabled": String(!!o.disabled), title: o.reason || "",
         onclick: () => choose(o), onpointermove: () => mark(i) }, ...row(o), o.value === value ? icon("check", "sm") : null));
     });
     if (footer) pop.append(h("button", { type: "button", class: "dd-opt dd-footer", role: "menuitem", onclick: () => { close(false); footer.onclick(); } },

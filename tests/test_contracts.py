@@ -1,4 +1,6 @@
 """The catalogue contract: every provider emits valid items, sizes and sharing are honest, bad items are refused."""
+import json
+
 import pytest
 import requests
 from starlette.testclient import TestClient
@@ -6,6 +8,7 @@ from starlette.testclient import TestClient
 import cf_api
 import cf_apps
 import cf_contracts as C
+import cf_sizes
 
 
 @pytest.fixture(scope="module")
@@ -46,8 +49,23 @@ def test_every_kind_has_something_recommended_and_nothing_is_marked_validated_wi
         assert all(i["status"] != "validado" and not i["compat"]["validated"] for i in items)  # nothing is validated on a GPU yet
 
 
-def test_recipe_download_size_is_the_sum_of_named_parts_and_shared_files_are_declared(api):
-    models = {i["id"]: i for i in get(api, kind="model", view="recommended")}
+def test_recipe_download_size_is_the_sum_of_named_parts_and_shared_files_are_declared(api, monkeypatch):
+    # Exercise the real on-disk cache with deterministic byte counts for an offline catalogue.
+    parts = cf_sizes.lab.PRESETS["z-image"].files
+    sizes = {f"{repo}/{path}": size for (repo, path), size in zip(parts.values(), (3_000_000, 8_000_000, 1_000_000))}
+    repo, path = cf_sizes.lab.PRESETS["flux2"].files["Encoder"]
+    sizes[f"{repo}/{path}"] = 8_000_000
+    path = cf_sizes.cache_path(cf_apps.ENV["base"])
+    previous = path.read_bytes() if path.exists() else None
+    path.write_text(json.dumps(sizes), encoding="utf-8")
+    monkeypatch.setattr(cf_sizes, "head", lambda *_: None)
+    try:
+        models = {i["id"]: i for i in get(api, kind="model", view="recommended")}
+    finally:
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(previous)
     z = models["z-image"]
     assert [p["label"] for p in z["size_parts"]] == ["Modelo de difusão", "Encoder de texto", "VAE"]
     assert z["size"] == sum(p["size"] for p in z["size_parts"])

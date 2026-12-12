@@ -43,7 +43,7 @@ def civitai_search(role, family, civitai_dir, query, cursor):
     have = {path.name for _k, _d, path in civitai.inventory(civitai_dir, preset, role)}
     items = []
     for card in cards:
-        files = sorted(card["files"], key=lambda f: (f.get("size_bytes") or 0))[:6]  # one item per FILE: nothing is picked silently
+        files = sorted(card["files"], key=lambda f: (f.get("size_bytes") or 0))  # one item per FILE: nothing is picked silently
         many = len(card["files"]) > 1
         for file in files:
             installed = any(name.startswith(f'{card["version"]}-{file["file"]}-') for name in have)

@@ -182,7 +182,7 @@ def search_item(entry, kind, family, role):
 
 def lora_card_items(card, family, ctx, have):
     """One item per downloadable FILE of the version (ranks / quantisations), each with its own identity, size and install state."""
-    files = sorted(card["files"], key=lambda f: (f.get("size_bytes") or 0))[:6]
+    files = sorted(card["files"], key=lambda f: (f.get("size_bytes") or 0))
     many = len(card["files"]) > 1
     out = []
     for file in files:

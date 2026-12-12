@@ -7,7 +7,7 @@ const KIND = { engine: "Motor compartilhado", step: "Passo de grafo", action: "A
 const STATE_TONE = { "TESTADO CPU": "ok", "TESTADO API REAL": "ok", "TESTADO GPU": "ok", "INTEGRADO E VALIDADO": "ok", "CÓDIGO ESCRITO": "warn", "BLOQUEADO_GPU": "warn", "NÃO INICIADO": "" };
 const MODE = { app: "é a tela do app", step: "usa dentro do app", insertion: "pode ser inserida" };
 
-const port = p => h("span", { class: `cap-port t-${p.type}${p.required ? "" : " opt"}`, title: p.note || (p.required ? "obrigatória" : "opcional") }, `${p.name}: ${p.type}${p.many ? "[]" : ""}`);
+const port = p => h("span", { class: `cap-port t-${p.type}${p.required ? "" : " opt"}`, title: p.note || (p.required ? "obrigatória" : "opcional") }, `${p.name}: ${[p.type, ...(p.alternatives || [])].join(" ou ")}${p.many ? "[]" : ""}`);
 
 function card(c, apps, focus) {
   const lane = c.requires.lane === "gpu" ? `GPU ≥ ${c.requires.vram_gb || "?"} GB VRAM` : "roda em CPU";

@@ -61,15 +61,16 @@ def sha256_of(path):
 
 
 def load(name, base, progress=None):
-    from spandrel import ImageModelDescriptor, ModelLoader
-
     spec = MODELS[name]
     weight = Path(base) / "upscalers" / spec["file"]
-    if not weight.is_file():
+    downloaded = not weight.is_file()
+    if downloaded:
         download.fetch(spec["url"], weight, progress=progress, label=spec["file"])
-        if spec["sha256"] and sha256_of(weight) != spec["sha256"]:
+    if spec["sha256"] and sha256_of(weight) != spec["sha256"]:
+        if downloaded:
             weight.unlink(missing_ok=True)
-            raise ValueError(f"O arquivo de {short(name)} não confere com o SHA-256 publicado; download recusado.")
+        raise ValueError(f"O arquivo de {short(name)} não confere com o SHA-256 publicado; instalação recusada.")
+    from spandrel import ImageModelDescriptor, ModelLoader
     model = ModelLoader().load_from_file(str(weight))
     if not isinstance(model, ImageModelDescriptor):
         raise ValueError("O arquivo não é um upscaler de imagem suportado.")

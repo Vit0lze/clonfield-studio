@@ -188,8 +188,8 @@ class Run:
         response.raise_for_status()
         return response.json()[0]["id"]
 
-    def import_result(self, result):
-        response = self.c.post("/import", {"path": result["path"]})
+    def import_result(self, job, result):
+        response = self.c.post("/import", {"path": result["path"], "job_id": job["id"]})
         response.raise_for_status()
         return response.json()["id"]
 
@@ -287,7 +287,7 @@ def _create(run, case, model, prompt, aspect="1:1", **extra):
     files = run.collect(case, job)
     images = [r for r in job["results"] if r["kind"] == "image"]
     if images:
-        run.kept[case] = run.import_result(images[0])
+        run.kept[case] = run.import_result(job, images[0])
     return files, f"{secs}s"
 
 
@@ -412,7 +412,7 @@ def case_animate(run):
     files = run.collect("animate", job)
     videos = [r for r in job["results"] if r["kind"] == "video"]
     if videos:
-        run.kept["animate"] = run.import_result(videos[0])
+        run.kept["animate"] = run.import_result(job, videos[0])
     return files, f"{secs}s"
 
 

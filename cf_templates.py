@@ -72,15 +72,13 @@ def prepare(session, graph, progress, *, key, video, image):
     files = files_for(key, graph)
     for index, (name, entry) in enumerate(files):
         target = root / entry["folder"] / name
-        if not (target.is_file() and target.stat().st_size):
+        if not (target.exists() or target.is_symlink()):
             try:
                 cf_download.fetch_hf(entry["repo"], entry["path"], target, revision=entry["revision"], token=os.environ.get("HF_TOKEN") or None,
                                      progress=(lambda f, desc=None, **_: progress((index + f) / len(files), desc=desc)) if progress else None)
             except cf_download.DownloadError as exc:
                 raise ValueError(str(exc)) from None
-        if abs(target.stat().st_size - entry["size"]) > max(8_000_000, entry["size"] // 50):
-            target.unlink(missing_ok=True)
-            raise ValueError(f"{name} baixou com tamanho diferente do publicado; removido. Tente de novo.")
+        cf_download.verify_weight(target, entry["size"], entry["sha256"])
     spec = TEMPLATES[key]
     graph[spec["video"]]["inputs"]["file"] = upload_input(session, video)
     graph[spec["image"]]["inputs"]["image"] = upload_input(session, image)

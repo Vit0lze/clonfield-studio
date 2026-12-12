@@ -4,6 +4,7 @@ import { h, icon, toast } from "./ui.js";
 
 export const favs = { items: [] };
 const listeners = new Set();
+const pending = new Set();
 /** Subscribe to favourite changes (views re-sort themselves). Returns the unsubscribe function. */
 export const onFavs = fn => { listeners.add(fn); return () => listeners.delete(fn); };
 const notify = () => listeners.forEach(fn => { try { fn(); } catch { /* a view that is gone */ } });
@@ -23,6 +24,9 @@ function paintAll(kind, id, on) {
 }
 
 export async function toggleFav(kind, id, meta = {}) {
+  const key = keyOf(kind, id);
+  if (pending.has(key)) return;
+  pending.add(key);
   const was = isFav(kind, id);
   // optimistic: the star flips at once, then the server confirms (or we roll back)
   favs.items = was ? favs.items.filter(i => !(i.kind === kind && i.id === id)) : [...favs.items, { kind, id, meta, time: Date.now() / 1000 }];
@@ -35,7 +39,7 @@ export async function toggleFav(kind, id, meta = {}) {
     favs.items = was ? [...favs.items, { kind, id, meta, time: Date.now() / 1000 }] : favs.items.filter(i => !(i.kind === kind && i.id === id));
     paintAll(kind, id, was);
     toast(error.message || "Não foi possível salvar o favorito.", "err");
-  }
+  } finally { pending.delete(key); }
 }
 
 export function starButton(kind, id, meta = {}, { cls = "" } = {}) {

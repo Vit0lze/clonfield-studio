@@ -130,4 +130,4 @@ def test_region_fields_offer_both_engines_with_detailed_boxes(monkeypatch):
     monkeypatch.setenv("CLONFIELD_FAKE_VRAM", "15")
     fields = {f["id"]: f for f in cf_apps.registry()["region"].fields(cf_tiers.detect())}
     assert {o["value"] for o in fields["engine"]["options"]} == {"qwen", "moss"} and fields["engine"]["default"] == "qwen" and fields["boxes"]["detail"] is True
-    assert cf_apps.registry()["openjutsu"].describe(cf_tiers.detect())["slow"] and not cf_apps.registry()["openjutsu"].describe(cf_tiers.detect())["blocked"]
+    assert cf_apps.registry()["openjutsu"].describe(cf_tiers.detect())["blocked"] and not cf_apps.registry()["openjutsu"].describe(cf_tiers.detect())["slow"]

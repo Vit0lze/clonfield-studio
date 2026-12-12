@@ -7,7 +7,7 @@ A graph is {"nodes": [{"id", "cap", "inputs": {port: {"media": id} | {"from": "n
     every input), so an unchanged node is a cache hit and only changed nodes (and their descendants) recompute. That is the
     partial re-run, and also resume: after a cancel or a crash the same graph reuses everything that finished.
   * Every run writes a provenance record: which capability version ran, with which inputs/params, which nodes were cached.
-Outputs live under <out_dir>/dag/cache/<hash>/ so the job manager can publish them like any other result.
+Outputs live in immutable versions under <out_dir>/dag/cache/ so old runs keep their files when a node is recomputed.
 
 Control flow (all optional, all explained by validate()):
   * `"each": "<input or bound param>"` runs the node ONCE PER ITEM of a list (a queue of items). Every item has its own cache entry, so
@@ -19,12 +19,15 @@ Control flow (all optional, all explained by validate()):
     two nodes with the same test (one plain, one `not`) make an if/else; a step whose inputs are all optional (`first_of`) joins the branches.
 """
 
+import copy
 import hashlib
 import json
+import re
 import shutil
 import threading
 import time
 import uuid
+import weakref
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -32,6 +35,18 @@ import cf_capabilities as caps
 
 _hash_lock = threading.Lock()
 _file_hashes = {}
+_cache_locks_guard = threading.Lock()
+_cache_locks = weakref.WeakValueDictionary()
+
+
+def _cache_lock(env, digest):
+    ident = (str(env.cache.resolve()), digest)
+    with _cache_locks_guard:
+        lock = _cache_locks.get(ident)
+        if lock is None:
+            lock = threading.Lock()
+            _cache_locks[ident] = lock
+        return lock
 
 
 class DagInvalid(ValueError):
@@ -100,7 +115,7 @@ def coerce_param(spec, value):
             number = float(value.strip().replace(",", "."))
         except ValueError:
             return value
-        return int(number) if number == int(number) else number
+        return int(number) if number.is_integer() else number
     if isinstance(value, str) and kind == "bool":
         word = value.strip().lower()
         return True if word in ("true", "sim", "1", "yes") else False if word in ("false", "nao", "não", "0", "no") else value
@@ -133,6 +148,43 @@ def condition_holds(when, value):
 
 def validate(graph, registry, tier=None, resolve_media=None):
     """-> dict(ok, errors, order, resources). `resolve_media(id)` returns {"type", "path"} or None."""
+    structural = []
+    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+        structural.append(error(None, "bad_graph", "o grafo precisa de uma lista de nós"))
+    else:
+        for node in graph["nodes"]:
+            if not isinstance(node, dict):
+                structural.append(error(None, "bad_node", "cada nó precisa ser um objeto"))
+                continue
+            if not isinstance(node.get("cap"), str):
+                structural.append(error(node.get("id"), "unknown_capability", "a capacidade precisa ser identificada por texto"))
+            for field in ("inputs", "params", "bind"):
+                if field in node and not isinstance(node[field], dict):
+                    structural.append(error(node.get("id"), "bad_node", f"{field} precisa ser um objeto"))
+            if node.get("each") is not None and not isinstance(node["each"], str):
+                structural.append(error(node.get("id"), "bad_each", "each precisa ser texto"))
+            inputs = node.get("inputs")
+            if isinstance(inputs, dict):
+                for value in inputs.values():
+                    for ref in value if isinstance(value, list) else [value]:
+                        if not isinstance(ref, dict) or len(ref) != 1 or not isinstance(next(iter(ref.values()), None), str) or next(iter(ref), None) not in ("media", "from"):
+                            structural.append(error(node.get("id"), "bad_input", "cada origem deve indicar mídia ou saída por texto"))
+            bind = node.get("bind")
+            if isinstance(bind, dict):
+                for ref in bind.values():
+                    if not isinstance(ref, str) and not (isinstance(ref, dict) and isinstance(ref.get("from"), str) and ("path" not in ref or isinstance(ref["path"], str))):
+                        structural.append(error(node.get("id"), "bad_bind", "cada vínculo precisa indicar uma saída por texto"))
+            when = node.get("when")
+            if when is not None:
+                if not isinstance(when, dict) or not isinstance(when.get("from"), str):
+                    structural.append(error(node.get("id"), "bad_when", "a condição precisa indicar uma saída por texto"))
+                elif (("path" in when and not isinstance(when["path"], str))
+                      or ("not" in when and not isinstance(when["not"], bool))
+                      or any(isinstance(when.get(k), bool) or not isinstance(when[k], (int, float))
+                             for k in ("gte", "lte") if k in when)):
+                    structural.append(error(node.get("id"), "bad_when", "a condição exige caminho de texto, negação booleana e limites numéricos"))
+    if structural:
+        return dict(ok=False, errors=structural, order=[], resources=dict(vram_gb=0, ram_gb=0, disk_gb=0.0, lanes=[], lane="cpu", risk="low"))
     errors, nodes = [], {}
     for node in (graph or {}).get("nodes") or []:
         nid = node.get("id")
@@ -183,6 +235,8 @@ def validate(graph, registry, tier=None, resolve_media=None):
         each = node.get("each")
         if each is not None and each not in ports and each not in bound:
             errors.append(error(nid, "bad_each", f"{nid}: «each» aponta para «{each}», que não é uma entrada nem um parâmetro ligado de {cap.id}"))
+        elif each in ports and each not in bound and not given.get(each):
+            errors.append(error(nid, "bad_each", f"{nid}: «each» precisa de uma origem não vazia em «{each}»"))
         for name in given:
             if name not in ports:
                 errors.append(error(nid, "unknown_input", f"{nid}: «{name}» não é uma entrada de {cap.id} (entradas: {', '.join(ports) or 'nenhuma'})"))
@@ -211,9 +265,11 @@ def validate(graph, registry, tier=None, resolve_media=None):
             sources = given.get(port.name)
             if sources is None:
                 if port.required:
-                    errors.append(error(nid, "missing_input", f"{nid}: falta a entrada «{port.name}» ({port.type}) de {cap.id}"))
+                    errors.append(error(nid, "missing_input", f"{nid}: falta a entrada «{port.name}» ({port.label}) de {cap.id}"))
                 continue
             sources = sources if isinstance(sources, list) else [sources]
+            if not sources and port.required:
+                errors.append(error(nid, "missing_input", f"{nid}: a entrada obrigatória «{port.name}» está vazia"))
             if len(sources) > 1 and not port.many and each != port.name:
                 errors.append(error(nid, "too_many", f"{nid}: «{port.name}» aceita só uma origem"))
             for src in sources:
@@ -232,8 +288,8 @@ def validate(graph, registry, tier=None, resolve_media=None):
                 else:
                     errors.append(error(nid, "bad_input", f"{nid}: «{port.name}» precisa de {{from}} ou {{media}}"))
                     continue
-                if have != port.type:
-                    errors.append(error(nid, "type_mismatch", f"{nid}: «{port.name}» de {cap.id} espera {port.type}, mas recebe {have}"
+                if not port.accepts(have):
+                    errors.append(error(nid, "type_mismatch", f"{nid}: «{port.name}» de {cap.id} espera {port.label}, mas recebe {have}"
                                                              + (" (use uma capacidade que converta antes)" if have in caps.MEDIA else "")))
                 if listy and not port.many and each != port.name:
                     errors.append(error(nid, "list_to_single", f"{nid}: «{port.name}» de {cap.id} recebe uma lista; use \"each\": \"{port.name}\" para rodar uma vez por item, ou um passo que junte a lista"))
@@ -246,8 +302,9 @@ def validate(graph, registry, tier=None, resolve_media=None):
         resources["vram_gb"] = max(resources["vram_gb"], req.get("vram_gb", 0))
         resources["ram_gb"] = max(resources["ram_gb"], req.get("ram_gb", 0))
         resources["disk_gb"] += req.get("disk_gb", 0)
-        resources["lanes"].add(req.get("lane", "cpu"))
-        if cap.risk != "low":
+        app = registry.apps.get(cap.id.removeprefix("app.")) if cap.id.startswith("app.") else None
+        resources["lanes"].add(app.lane_for(given_params, bound) if app else req.get("lane", "cpu"))
+        if cap.risk == "high" or (cap.risk != "low" and resources["risk"] == "low"):
             resources["risk"] = cap.risk
     order = toposort(nodes, edges)
     if order is None:
@@ -289,11 +346,50 @@ def descendants(graph, start):
     return seen
 
 
+def media_refs(graph):
+    """Yield only external media sources, including list-valued inputs."""
+    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+        return
+    for node in graph["nodes"]:
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for value in inputs.values():
+            for ref in value if isinstance(value, list) else [value]:
+                if isinstance(ref, dict) and "from" not in ref and isinstance(ref.get("media"), str):
+                    yield ref
+
+
 class Env:
     """What a run needs from the outside: where things live, the GPU tier, and how an uploaded media id becomes a file."""
 
     def __init__(self, base, out_dir, tier, resolve_media):
         self.base, self.out_dir, self.tier, self.resolve_media = Path(base), Path(out_dir), tier, resolve_media
+        self.asset_versions = {}
+
+    def pin_media(self, graph, resolved=None):
+        """Capture the authorized artifact and pin its version before the run enters the queue."""
+        graph = copy.deepcopy(graph)
+        observed = {} if resolved is None else resolved
+        captured, versions, missing = {}, {}, set()
+        for ref in media_refs(graph):
+            ident = ref["media"]
+            if ident not in observed:
+                observed[ident] = self.resolve_media(ident)
+            artifact = observed[ident]
+            if artifact and artifact.get("version_id"):
+                version = artifact["version_id"]
+                ref["media"] = version
+                versions[ident] = version
+                captured[version] = artifact
+            elif artifact:
+                captured[ident] = artifact
+            else:
+                missing.add(ident)
+        # The scoped resolver grants access only to files authorized while pinning the input graph.
+        env = Env(self.base, self.out_dir, self.tier, lambda ident: captured.get(ident) if isinstance(ident, str) and ident not in missing else None)
+        env.asset_versions = versions
+        return graph, env
 
     @property
     def cache(self):
@@ -318,13 +414,13 @@ def _decode(root, a):
     return None if art["path"] and not Path(art["path"]).is_file() else art
 
 
-def load_cached(env, digest):
-    meta = env.cache / digest / "meta.json"
+def _load_cache_dir(directory):
+    meta = directory / "meta.json"
     if not meta.is_file():
         return None
     try:
         data = json.loads(meta.read_text(encoding="utf-8"))
-        root = env.cache / digest / "out"
+        root = directory / "out"
         outputs = {}
         for name, a in data["outputs"].items():
             if "items" in a:
@@ -341,6 +437,19 @@ def load_cached(env, digest):
         return None
 
 
+def load_cached(env, digest):
+    pointer = env.cache / "current" / f"{digest}.json"
+    try:
+        version = json.loads(pointer.read_text(encoding="utf-8"))["version"]
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{32}", version):
+            return None
+        return _load_cache_dir(env.cache / "versions" / digest / version)
+    except FileNotFoundError:
+        return _load_cache_dir(env.cache / digest)  # existing caches remain readable
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _encode(a, staging, stem):
     entry = dict(type=a["type"], value=a.get("value"))
     if a.get("path"):
@@ -351,20 +460,41 @@ def _encode(a, staging, stem):
     return entry
 
 
-def store(env, digest, cap, outputs, seconds):
-    final = env.cache / digest
-    staging = env.cache / f".{digest}.{uuid.uuid4().hex[:6]}"
-    (staging / "out").mkdir(parents=True)
-    meta = {}
-    for name, a in outputs.items():
-        if isinstance(a, list):
-            meta[name] = dict(items=[_encode(item, staging, f"{name}-{i + 1}") for i, item in enumerate(a)])
-        else:
-            meta[name] = _encode(a, staging, name)
-    (staging / "meta.json").write_text(json.dumps(dict(capability=cap.id, version=cap.version, seconds=round(seconds, 3), outputs=meta), ensure_ascii=False), encoding="utf-8")
-    shutil.rmtree(final, ignore_errors=True)
-    staging.replace(final)  # atomic: a cancelled node never leaves a half-written cache entry
-    return load_cached(env, digest)
+def store(env, digest, cap, outputs, seconds, force=False):
+    """Publish an immutable version; existing run paths never move or disappear."""
+    with _cache_lock(env, digest):
+        if not force:
+            cached = load_cached(env, digest)
+            if cached is not None:
+                return cached
+        version = uuid.uuid4().hex
+        versions = env.cache / "versions" / digest
+        versions.mkdir(parents=True, exist_ok=True)
+        staging = versions / f".{version}.part"
+        final = versions / version
+        pointer_dir = env.cache / "current"
+        pointer_dir.mkdir(parents=True, exist_ok=True)
+        pointer = pointer_dir / f"{digest}.json"
+        partial = pointer_dir / f".{digest}.{version}.part"
+        try:
+            (staging / "out").mkdir(parents=True)
+            meta = {}
+            for name, a in outputs.items():
+                if isinstance(a, list):
+                    meta[name] = dict(items=[_encode(item, staging, f"{name}-{i + 1}") for i, item in enumerate(a)])
+                else:
+                    meta[name] = _encode(a, staging, name)
+            (staging / "meta.json").write_text(json.dumps(dict(capability=cap.id, version=cap.version, seconds=round(seconds, 3), outputs=meta), ensure_ascii=False), encoding="utf-8")
+            staging.replace(final)
+            result = _load_cache_dir(final)
+            if result is None:
+                raise ValueError("Resultado de cache inválido.")
+            partial.write_text(json.dumps({"version": version}), encoding="utf-8")
+            partial.replace(pointer)
+            return result
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+            partial.unlink(missing_ok=True)
 
 
 def write_run(env, run):
@@ -391,7 +521,7 @@ def _as_list(x):
 MAX_ITEMS = 64  # one node never fans out past this: a queue that long is a batch, not a graph
 
 
-def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
+def execute(graph, registry, env, ctx, run_id=None, force=(), check=None, *, job_id=None):
     """Run the graph. `force` node ids (and their descendants) ignore the cache. Returns the run record.
     Raises DagInvalid before running anything; raises whatever ctx.check() raises on cancel (the run record says where it stopped)."""
     report = validate(graph, registry, env.tier, env.resolve_media)
@@ -403,7 +533,9 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
         forced |= descendants(graph, f)
     run = dict(id=run_id or uuid.uuid4().hex[:12], created=time.time(), status="executando", order=report["order"], resources={**report["resources"]},
                nodes={nid: dict(status="pendente", capability=nodes[nid]["cap"], version=registry.get(nodes[nid]["cap"]).version) for nid in report["order"]},
-               graph=graph)
+               graph=graph, asset_versions=env.asset_versions)
+    if job_id is not None:
+        run["job_id"] = job_id
     if run_id:
         try:
             run["created"] = load_run(env, run_id).get("created", run["created"])
@@ -432,6 +564,11 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
                             skip = "condição não atendida"
                     except ValueError as exc:
                         raise ValueError(f"{nid}: condição: {exc}") from None
+            if skip:
+                rec.update(status="ignorado", reason=skip, started=time.time(), finished=time.time())
+                values[nid] = None
+                write_run(env, run)
+                continue
             for name, ref in (node.get("bind") or {}).items():
                 text, path = bind_ref(ref)
                 other, out_name = parse_ref(text)
@@ -478,7 +615,12 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
                 if each in gathered:
                     entries = _as_list(gathered[each]) if gathered[each] is not None else []
                 else:
-                    entries = bound[each]
+                    entries = bound[each] if each in listy_bound else [bound[each]]
+                if not entries:
+                    rec.update(status="ignorado", reason=f"«{each}» não recebeu itens", started=time.time(), finished=time.time(), items=0)
+                    values[nid] = None
+                    write_run(env, run)
+                    continue
                 if len(entries) > MAX_ITEMS:
                     raise ValueError(f"{nid}: «each» tem {len(entries)} itens; o máximo por passo é {MAX_ITEMS}")
                 plan = []
@@ -491,7 +633,7 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
                     else:
                         p[each] = entry
                     plan.append((g, p, h))
-            missing = [pt.name for pt in cap.inputs if pt.required and each is None and gathered.get(pt.name) in (None, [])]
+            missing = [pt.name for pt in cap.inputs if pt.required and pt.name != each and gathered.get(pt.name) in (None, [])]
             if missing:
                 raise ValueError(f"{nid}: a entrada «{missing[0]}» ficou vazia")
             for _g, p, _h in plan:
@@ -520,7 +662,7 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
                 started = time.monotonic()
                 try:
                     produced = runner(env_dict(env), ctx, g, p, work)
-                    results.append(store(env, digest, cap, produced, time.monotonic() - started))
+                    results.append(store(env, digest, cap, produced, time.monotonic() - started, force=nid in forced))
                 finally:
                     shutil.rmtree(work, ignore_errors=True)
             if each is None:
@@ -530,7 +672,7 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
             rec.update(status="em cache" if cached_count == len(plan) else "concluído", finished=time.time(), cached_items=cached_count)
             rec["outputs"] = {name: _summary(a) for name, a in values[nid].items()}
             write_run(env, run)
-        run["status"] = "concluído"
+        run["status"] = "publicando" if job_id is not None else "concluído"
     except BaseException as exc:
         status = getattr(exc, "status", "falhou")
         run["status"] = status if status in ("cancelado", "falhou") else "falhou"
@@ -547,6 +689,34 @@ def execute(graph, registry, env, ctx, run_id=None, force=(), check=None):
     run["final"] = {nid: run["nodes"][nid]["outputs"] for nid in sinks(graph) if run["nodes"][nid].get("outputs")}
     write_run(env, run)
     return run
+
+
+def published_run(run, job):
+    """Present a managed run according to the durable publication outcome."""
+    if not run.get("job_id"):
+        return run
+    view = dict(run)
+    terminal = ("concluído", "falhou", "cancelado", "travado")
+    if job is None:
+        view.update(status="falhou", error="O job desta execução não foi encontrado.")
+    elif job["status"] in terminal and not job.get("persistence_warning"):
+        view.update(status=job["status"], finished=job.get("finished") or run.get("finished"))
+        if job["status"] != "concluído" and job.get("message"):
+            view["error"] = job["message"]
+    if view["status"] != "concluído":
+        view.pop("final", None)
+    return view
+
+
+def finish_publication(env, job):
+    if job.persistence_warning:
+        return
+    try:
+        run = load_run(env, job.params["run"])
+    except FileNotFoundError:  # a queued job can be cancelled before creating a run record
+        return
+    if run.get("job_id") == job.id:
+        write_run(env, published_run(run, job.snapshot()))
 
 
 def sinks(graph):
@@ -612,12 +782,12 @@ def chain(stages, registry):
             options = [p for p in cap.inputs if p.name not in taken]
             link = None
             for port in sorted(options, key=lambda p: not p.required):
-                out = next((o for o in pcap.outputs if o.name == port.name and o.type == port.type), None) or next((o for o in pcap.outputs if o.type == port.type), None)
+                out = next((o for o in pcap.outputs if o.name == port.name and port.accepts(o.type)), None) or next((o for o in pcap.outputs if port.accepts(o.type)), None)
                 if out is not None:
                     link = (port, out)
                     break
             if link is None and not any("from" in v for v in inputs.values() if isinstance(v, dict)):
-                raise ValueError(f"passo {index}: {cap.id} não aceita o que {pcap.id} produz ({', '.join(o.type for o in pcap.outputs)}); ele aceita {', '.join(f'{p.name}:{p.type}' for p in cap.inputs) or 'nada'}")
+                raise ValueError(f"passo {index}: {cap.id} não aceita o que {pcap.id} produz ({', '.join(o.type for o in pcap.outputs)}); ele aceita {', '.join(f'{p.name}:{p.label}' for p in cap.inputs) or 'nada'}")
             if link is not None:
                 port, out = link
                 inputs[port.name] = {"from": f"{pid}.{out.name}"}
@@ -711,7 +881,7 @@ def edit(graph, ops, registry):
                     users = [n for n in nodes if n is not node and ref in sources_of(n)]
                     if not users:
                         continue
-                    feed = next((src for p in cap.inputs if p.type == out.type for src in [((node.get("inputs") or {}).get(p.name))] if isinstance(src, dict)), None)
+                    feed = next((src for p in cap.inputs if p.accepts(out.type) for src in [((node.get("inputs") or {}).get(p.name))] if isinstance(src, dict)), None)
                     if feed is None:
                         raise ValueError(f"«{node['id']}» alimenta {', '.join(u['id'] for u in users)} e não tem uma entrada do tipo {out.type} para repassar; remova ou troque esses passos também")
                     if "from" in feed:
@@ -728,7 +898,7 @@ def edit(graph, ops, registry):
                 out = next((o for o in cap.outputs if o.name == op.get("output")), None) if op.get("output") else (cap.outputs[0] if cap.outputs else None)
                 if out is None:
                     raise ValueError(f"«{node['id']}» não tem a saída «{op.get('output')}»")
-                port = next((p for p in new_cap.inputs if p.type == out.type), None)
+                port = next((p for p in new_cap.inputs if p.accepts(out.type)), None)
                 back = next((o for o in new_cap.outputs if o.type == out.type), None)
                 if port is None or back is None:
                     raise ValueError(f"{new_cap.id} não recebe e devolve {out.type}, então não cabe depois de «{node['id']}.{out.name}»")

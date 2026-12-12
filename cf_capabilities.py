@@ -16,6 +16,7 @@ BLOQUEADO_GPU. Nothing here claims a GPU result that was not measured.
 """
 
 import dataclasses
+import math
 import re
 from pathlib import Path
 
@@ -33,6 +34,14 @@ class Port:
     required: bool = True
     many: bool = False
     note: str = ""
+    alternatives: tuple = ()
+
+    def accepts(self, kind):
+        return kind == self.type or kind in self.alternatives
+
+    @property
+    def label(self):
+        return " ou ".join((self.type, *self.alternatives))
 
 
 @dataclasses.dataclass
@@ -99,7 +108,7 @@ def run_quality_gate(env, ctx, inputs, params, workdir):
         from PIL import Image
         context["reference"] = Image.open(_image_in(inputs, "reference")["path"]).convert("RGB")
     verdicts = cf_refine.judge(source["path"], context, names)
-    report = dict(passed=not cf_refine.failures(verdicts), verdicts=[dataclasses.asdict(v) for v in verdicts])
+    report = cf_refine.technical_report(verdicts)
     return {"image": art("image", source["path"]), "report": art("json", value=report)}
 
 
@@ -112,7 +121,8 @@ def run_look(env, ctx, inputs, params, workdir):
 
 def run_frame(env, ctx, inputs, params, workdir):
     import cf_finish
-    path, note = cf_finish.image_edit(_image_in(inputs)["path"], cf_finish.FRAME, None, 0, params.get("ratio"), params.get("fit", "Preencher"),
+    ratio = params.get("ratio", next(iter(cf_finish.SIZES)))
+    path, note = cf_finish.image_edit(_image_in(inputs)["path"], cf_finish.FRAME, None, 0, ratio, params.get("fit", "Preencher"),
                                       params.get("format", "PNG"), workdir, tuple(params.get("focus") or (0.5, 0.5)))
     return {"image": art("image", path, note)}
 
@@ -176,6 +186,19 @@ def _items(inputs, name):
     return got if isinstance(got, list) else ([got] if got else [])
 
 
+def run_video_quality_gate(env, ctx, inputs, params, workdir):
+    import cf_refine
+    path = inputs["video"]["path"]
+    report = cf_refine.video_quality(path, ctx.check,
+                                     freeze_seconds=float(params.get("freeze_seconds", 1.0)),
+                                     freeze_noise=float(params.get("freeze_noise", .003)),
+                                     black_seconds=float(params.get("black_seconds", 1.0)),
+                                     black_pixel=float(params.get("black_pixel", .10)),
+                                     black_ratio=float(params.get("black_ratio", .98)),
+                                     flicker_delta=float(params.get("flicker_delta", .18)))
+    return {"video": art("video", path), "report": art("json", value=report)}
+
+
 def run_video_frames(env, ctx, inputs, params, workdir):
     import cf_finish
     path = inputs["video"]["path"]
@@ -186,8 +209,8 @@ def run_video_frames(env, ctx, inputs, params, workdir):
     out = []
     for i, moment in enumerate(times, 1):
         target = Path(workdir) / f"frame-{i:02d}.png"
-        cf_finish.extract_frame(path, moment, target)
-        out.append(art("image", target, dict(second=moment)))
+        shown = cf_finish.extract_frame(path, moment, target)
+        out.append(art("image", target, dict(second=shown)))
     return {"frames": out}
 
 
@@ -381,7 +404,7 @@ def native():
                    "cf_upscale (spandrel)", "pesos: licença de cada modelo; código MIT", ("enlarge", "tiled"),
                    (Port("image", "image"),), (Port("image", "image"),), _params_upscale(), ("Upscaler",),
                    dict(vram_gb=0, ram_gb=3, disk_gb=0.1, lane="cpu"), dict(state="TESTADO CPU", evidence="Lanczos e 9 modelos em CPU (V7); GPU T4 não medida"), "low", run_upscale),
-        Capability("quality_gate", "Conferir qualidade técnica", "1.0", "step", "Mede nitidez, exposição, vazio e estrutura; não julga estética nem identidade.",
+        Capability("quality_gate", "Conferir qualidade técnica", "1.1", "step", "Mede nitidez, exposição, vazio e estrutura; não julga estética nem identidade.",
                    "cf_refine (método do scenario-labs, MIT)", "MIT", ("judge",),
                    (Port("image", "image"), Port("reference", "image", required=False)), (Port("image", "image"), Port("report", "json")),
                    {"checks": dict(type="list", default=["not_blank", "sharp", "exposure"], options=["not_blank", "sharp", "exposure", "size", "structure"])},
@@ -397,7 +420,7 @@ def native():
                     "format": dict(type="enum", default="PNG", options=list(cf_finish.FORMATS))}, (), cpu, tested, "low", run_frame),
         Capability("compare", "Comparar antes e depois", "1.0", "step", "Monta uma prancha lado a lado com duas imagens.", "cf_finish", "MIT", ("side_by_side",),
                    (Port("before", "image"), Port("after", "image")), (Port("image", "image"),), {}, (), cpu, tested, "low", run_compare),
-        Capability("still", "Extrair quadro", "1.0", "step", "Tira um quadro de um vídeo em um instante.", "cf_finish (ffmpeg)", "MIT", ("extract_frame",),
+        Capability("still", "Extrair quadro", "1.2", "step", "Tira um quadro de um vídeo em um instante.", "cf_finish (ffmpeg)", "MIT", ("extract_frame",),
                    (Port("video", "video"),), (Port("image", "image"),), {"time": dict(type="number", default=0, min=0, max=36000)}, (), cpu, tested, "low", run_still),
         Capability("outpaint_pad", "Preparar expansão (canvas cinza)", "1.0", "step", "Coloca a imagem num canvas cinza #808080 com lados múltiplos de 32 (até 2 MP) e gera a máscara da área original.",
                    "cf_edits (receita do LoRA Outpaint do Qwen 2.1)", "MIT", ("pad", "mask"), (Port("image", "image"),),
@@ -414,7 +437,18 @@ def native():
                    {"aspect": dict(type="string", default="1:1"), "quality": dict(type="enum", default="high", options=["standard", "high", "very_high", "ultra"]),
                     "gen_factor": dict(type="number", default=1.0, min=0.25, max=1.0)}, (), cpu, tested, "low", run_resolution_plan),
 
-        Capability("video_frames", "Quadros de um vídeo", "1.0", "step", "Tira um quadro a cada N segundos: vira uma lista para rodar um passo por quadro.", "cf_finish (ffmpeg)", "MIT", ("extract_frames",),
+        Capability("video_quality_gate", "Conferir continuidade técnica do vídeo", "1.2", "step",
+                   "Detecta congelamento e escuro, e localiza oscilações de luminosidade e lacunas na cadência para revisão.",
+                   "ffmpeg", "LGPL/GPL conforme build", ("freezedetect", "blackdetect", "signalstats"),
+                   (Port("video", "video"),), (Port("video", "video"), Port("report", "json")),
+                   {"freeze_seconds": dict(type="number", default=1.0, min=0.1, max=60),
+                    "freeze_noise": dict(type="number", default=.003, min=.000001, max=1),
+                    "black_seconds": dict(type="number", default=1.0, min=0.1, max=60),
+                    "black_pixel": dict(type="number", default=.10, min=0, max=1),
+                    "black_ratio": dict(type="number", default=.98, min=0, max=1),
+                    "flicker_delta": dict(type="number", default=.18, min=.01, max=1)},
+                   (), cpu, dict(state="TESTADO CPU", evidence="FFmpeg CPU com clipes de movimento, congelamento e preto"), "low", run_video_quality_gate),
+        Capability("video_frames", "Quadros de um vídeo", "1.2", "step", "Tira um quadro a cada N segundos: vira uma lista para rodar um passo por quadro.", "cf_finish (ffmpeg)", "MIT", ("extract_frames",),
                    (Port("video", "video"),), (Port("frames", "image", many=True),),
                    {"every_s": dict(type="number", default=1, min=0.1, max=60), "max": dict(type="number", default=8, min=1, max=MAX_LIST)}, (), cpu, tested, "low", run_video_frames),
         Capability("scenario_matrix", "Matriz de cenários", "1.0", "step", "Combina eixos (sujeito × lugar × hora…) num modelo de frase e devolve uma lista de pedidos.", "cf_capabilities", "MIT", ("combine",),
@@ -428,7 +462,7 @@ def native():
         Capability("pick_best", "Escolher a melhor", "1.0", "step", "Entre várias imagens, fica com a de maior nitidez, contraste ou melhor exposição (medida técnica, não estética).", "cf_refine", "MIT", ("select",),
                    (Port("images", "image", many=True),), (Port("image", "image"), Port("report", "json")),
                    {"by": dict(type="enum", default="sharp", options=["sharp", "contrast", "exposure"])}, (), cpu, tested, "low", run_pick_best),
-        Capability("video_join", "Juntar vídeos", "1.0", "step", "Emenda de 2 a 8 clipes numa sequência (ffmpeg).", "cf_finish (ffmpeg)", "MIT", ("concat",),
+        Capability("video_join", "Juntar vídeos", "1.2", "step", "Emenda de 2 a 8 clipes numa sequência a 24 fps.", "cf_finish (ffmpeg)", "MIT", ("concat",),
                    (Port("videos", "video", many=True),), (Port("video", "video"),),
                    {"ratio": dict(type="enum", default="Paisagem · 16:9", options=list(cf_finish.SEQUENCE_SIZES)), "fit": dict(type="enum", default="Preencher", options=["Preencher", "Manter imagem inteira"]),
                     "mute": dict(type="bool", default=True)}, (), cpu, tested, "low", run_video_join),
@@ -469,7 +503,7 @@ def native():
                    (Port("images", "image", many=True),), (Port("video", "video"),),
                    {"seconds": dict(type="number", default=2, min=0.5, max=8), "ratio": dict(type="enum", default="Paisagem · 16:9", options=list(cf_finish.SEQUENCE_SIZES)),
                     "zoom": dict(type="bool", default=True), "fade": dict(type="bool", default=True)}, (), cpu, tested, "low", cf_steps.run_slideshow),
-        Capability("video_fx", "Efeito de vídeo", "1.0", "step", "Boomerang (vai e volta, ótimo para loop), reverso ou mudança de velocidade (ffmpeg, sem áudio).", "cf_steps (ffmpeg)", "MIT", ("boomerang", "reverse", "speed"),
+        Capability("video_fx", "Efeito de vídeo", "1.2", "step", "Boomerang sem duplicar os extremos, reverso ou mudança de velocidade com a cadência da tomada (FFmpeg, sem áudio).", "cf_steps (ffmpeg)", "MIT", ("boomerang", "reverse", "speed"),
                    (Port("video", "video"),), (Port("video", "video"),),
                    {"op": dict(type="enum", default="boomerang", options=["boomerang", "reverse", "speed"]), "factor": dict(type="number", default=2, min=0.25, max=8)}, (), cpu, tested, "low", cf_steps.run_video_fx),
         Capability("blend", "Misturar duas imagens", "1.0", "step", "Mistura a segunda sobre a primeira (0–100%).", "cf_steps", "MIT", ("blend",),
@@ -486,17 +520,14 @@ def native():
 
 # ---------------------------------------------------------------- generated from the apps
 PRODUCES = {"clip": "video", "sequence": "video", "text2video": "video", "animate": "video", "openjutsu": "video", "board": "image",
-            "compare": "image", "seethrough": "file", "still": "image"}
+            "compare": "image", "seethrough": "file", "still": "image", "audio": "audio"}
 RISKY = {"openjutsu": "high", "faceswap": "medium", "scail2": "medium", "bfs": "medium"}  # the agent never runs these without the user confirming in the application
 APP_GPU_STATE = dict(state="BLOQUEADO_GPU", evidence="o app roda no Colab; nenhuma execução em GPU foi medida nesta máquina")
 
 
-def _port_type(accept):
+def _port_types(accept):
     kinds = {a.strip() for a in str(accept or "").split(",")}
-    for kind in ("image", "video", "audio"):
-        if kind in kinds:
-            return kind
-    return "file"
+    return tuple(kind for kind in ("image", "video", "audio") if kind in kinds) or ("file",)
 
 
 def app_capability(app, tier):
@@ -504,9 +535,19 @@ def app_capability(app, tier):
     fields = app.fields(tier)
     inputs, params = [], {}
     for f in fields:
+        if app.id == "storyboard" and f["id"] in ("story", "shots", "shot_plan"):
+            if f["id"] == "shot_plan":
+                params["shot_plan"] = dict(type="dict", required=True, note="Objeto com 2 a 6 planos na lista shots, com title, prompt e framing opcional.")
+            continue
+        if app.id == "audio" and f["id"] == "reprompt":
+            params["reprompt"] = dict(type="enum", default=False, options=[False],
+                                      note="No grafo, passe o prompt pronto. A expansão automática está disponível no app Áudio.")
+            continue
         if f["type"] == "files":
-            inputs.append(Port(f["id"], _port_type(f.get("accept")), required=int(f.get("min", 0)) > 0, many=int(f.get("max", 1)) > 1, note=f.get("label", "")))
-        elif f["type"] == "boxes":
+            primary, *alternatives = _port_types(f.get("accept"))
+            inputs.append(Port(f["id"], primary, required=int(f.get("min", 0)) > 0,
+                               many=int(f.get("max", 1)) > 1, note=f.get("label", ""), alternatives=tuple(alternatives)))
+        elif f["type"] == "boxes" or (app.id == "chroma" and f["id"] == "background_keyframes"):
             params[f["id"]] = dict(type="list", default=[])
         elif f["type"] == "model" and f.get("options"):  # the model is a choice the agent must be able to make
             params[f["id"]] = dict(type="enum", default=f.get("default"), options=[o["value"] if isinstance(o, dict) else o for o in f["options"]])
@@ -525,7 +566,8 @@ def app_capability(app, tier):
     out_type = PRODUCES.get(app.id) or ("video" if app.group == "Vídeo" else "image")
     lane = "gpu" if app.lane == "gpu" else "cpu"
     state = APP_GPU_STATE if lane == "gpu" else dict(state="TESTADO CPU", evidence="app de CPU executado nos testes de V6/V7")
-    return Capability(f"app.{app.id}", app.title, "1.0", "app", app.tagline, "cf_apps", "ver a nota do app", (app.id,), tuple(inputs),
+    version = "1.2" if app.id in ("clip", "still", "board", "sequence") else "1.0"
+    return Capability(f"app.{app.id}", app.title, version, "app", app.tagline, "cf_apps", "ver a nota do app", (app.id,), tuple(inputs),
                       (Port("result", out_type),), params, (), dict(vram_gb=app.min_vram, ram_gb=3 if lane == "cpu" else 8, disk_gb=0, lane=lane, offload=bool(app.offload)),
                       state, RISKY.get(app.id, "low"), None)
 
@@ -585,7 +627,7 @@ class Registry:
                 continue
             if produces and not any(p.type == produces for p in cap.outputs):
                 continue
-            if accepts and not any(p.type == accepts for p in cap.inputs):
+            if accepts and not any(p.accepts(accepts) for p in cap.inputs):
                 continue
             out.append(self.describe(cap.id))
         return out
@@ -601,8 +643,8 @@ def check_params(cap, params):
             continue
         kind = spec.get("type")
         if kind == "number":
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                problems.append(f"«{name}» precisa ser número")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and not math.isfinite(value)):
+                problems.append(f"«{name}» precisa ser número finito")
             elif (spec.get("min") is not None and value < spec["min"]) or (spec.get("max") is not None and value > spec["max"]):
                 problems.append(f"«{name}»={value} fora de {spec.get('min')}–{spec.get('max')}")
         elif kind == "enum" and spec.get("options") and value not in spec["options"]:

@@ -6,26 +6,29 @@ is not available, so nothing here can run by accident."""
 
 from __future__ import annotations
 
-_state = {"fn": None}
+import threading
+
+_state = threading.local()
 DEFAULTS = {"clonfield": 1}
 
 
 def set_generator(fn):
-    _state["fn"] = fn
+    _state.fn = fn
 
 
 def available() -> dict[str, int]:
-    return {"clonfield": 1} if _state["fn"] else {}
+    return {"clonfield": 1} if getattr(_state, "fn", None) else {}
 
 
 class ClonFieldWorker:
     def __init__(self, n: int = 1):
-        if not _state["fn"]:
+        self._generate = getattr(_state, "fn", None)
+        if not self._generate:
             raise RuntimeError("o gerador local do ClonField não foi registrado")
         self.name = f"clonfield-{n}"
 
     def generate(self, job) -> None:
-        _state["fn"](job.prompt, job.shape, list(job.refs), job.out)
+        self._generate(job.prompt, job.shape, list(job.refs), job.out)
         if not job.out.exists() or not job.out.stat().st_size:
             raise RuntimeError(f"o gerador local não escreveu {job.out.name}")
 

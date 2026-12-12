@@ -21,12 +21,21 @@ class LoopError(ValueError):
 
 def frames(path, side=SIDE, limit=MAX_FRAMES):
     """The clip as a float32 array (n, side, side, 3) in 0..1, resized (not cropped) to side x side."""
-    command = ["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"scale={side}:{side}:flags=area", "-frames:v", str(limit), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    done = subprocess.run(command, capture_output=True, timeout=120)
+    command = ["ffmpeg", "-v", "error", "-filter_threads", "1", "-threads", "2", "-i", str(path),
+               "-map", "0:v:0", "-vf", f"scale={side}:{side}:flags=area", "-fps_mode", "passthrough",
+               "-frames:v", str(limit + 1), "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=45)
+    except subprocess.TimeoutExpired as exc:
+        raise LoopError("Tempo esgotado ao medir a junção do vídeo.") from exc
+    except OSError as exc:
+        raise LoopError("FFmpeg indisponível para medir a junção do vídeo.") from exc
     if done.returncode or not done.stdout:
         raise LoopError("Não consegui ler os quadros do vídeo: " + (done.stderr.decode(errors="replace")[-200:] or "saída vazia"))
     size = side * side * 3
     count = len(done.stdout) // size
+    if count > limit:
+        raise LoopError(f"O vídeo passa de {limit} quadros; recorte-o antes de medir a emenda completa.")
     if count < 3:
         raise LoopError("O vídeo tem poucos quadros para medir a emenda.")
     return np.frombuffer(done.stdout[:count * size], dtype=np.uint8).reshape(count, side, side, 3).astype(np.float32) / 255.0
@@ -39,7 +48,9 @@ def seam(path):
     baseline = float(np.median(steps))
     jump = float(np.abs(clip[0] - clip[-1]).mean())
     ratio = jump / max(baseline, 1e-6)
-    if baseline < 1e-4:  # a frozen clip has no motion to compare against
+    if baseline < 1e-4 and jump >= 1e-4:
+        verdict, label = ("emenda visível", "a maior parte do vídeo está parada, mas o último quadro difere do primeiro; confira a junção")
+    elif baseline < 1e-4:
         verdict, label = ("parado", "o vídeo quase não se mexe; não há emenda para medir")
     elif ratio <= GOOD:
         verdict, label = ("sem emenda visível", f"a volta ao início é do tamanho de um passo normal ({ratio:.1f}×)")

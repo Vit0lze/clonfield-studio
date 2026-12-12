@@ -13,10 +13,13 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "vendor" / "content_factory"
 _state = {"data": None}
+_render_lock = threading.Lock()
 
 
 def configure(base):
@@ -41,15 +44,25 @@ def data():
 
 def ensure_render(log=lambda line: None):
     """DATA/render: the Remotion project copied from the vendored sources, with node_modules installed once."""
-    target = data() / "render"
-    if not target.exists():
-        shutil.copytree(ROOT / "render", target, ignore=shutil.ignore_patterns("node_modules"))
-    if not (target / "node_modules").exists():
-        if not shutil.which("npm"):
-            raise RuntimeError("npm (Node.js) não encontrado: necessário para renderizar o vídeo.")
-        log("Instalando o renderizador Remotion (uma vez)")
-        subprocess.run(["npm", "install", "--no-audit", "--no-fund"], cwd=target, check=True, capture_output=True, text=True)
-    return target
+    with _render_lock:
+        target = data() / "render"
+        if not (target / "package.json").is_file() or not (target / "package-lock.json").is_file():
+            shutil.copytree(ROOT / "render", target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("node_modules"))
+        marker = target / ".clonfield-render-ready"
+        fingerprint = hashlib.sha256((target / "package-lock.json").read_bytes()).hexdigest()
+        if not (target / "node_modules").is_dir() or not marker.is_file() or marker.read_text() != fingerprint:
+            marker.unlink(missing_ok=True)
+            if not shutil.which("npm"):
+                raise RuntimeError("npm (Node.js) não encontrado: necessário para renderizar o vídeo.")
+            log("Instalando o renderizador Remotion (uma vez)")
+            subprocess.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=target, check=True, capture_output=True, text=True)
+            partial = marker.with_suffix(".part")
+            try:
+                partial.write_text(fingerprint)
+                partial.replace(marker)
+            finally:
+                partial.unlink(missing_ok=True)
+        return target
 
 
 def ensure_profile():
@@ -87,7 +100,7 @@ def slugify(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:48] or "episodio"
 
 
-def create(script, title=None):
+def create(script, title=None, job_id=None):
     """Validate the script against its format's schema and write episodes/<slug>/beats.json. Returns the slug."""
     from jsonschema import ValidationError, validate
     from factory.core import formats as f
@@ -102,6 +115,10 @@ def create(script, title=None):
     if issues:
         raise ValueError("Roteiro com problemas: " + "; ".join(issues[:5]))
     slug = slugify(title or script.get("title") or "episodio")
+    if job_id is not None:
+        if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", job_id):
+            raise ValueError("Identificador do job inválido para a fábrica.")
+        slug = f"{slug}-{job_id.lower()}"
     folder = EPISODES / slug
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "beats.json").write_text(json.dumps(script, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -126,7 +143,7 @@ def set_image_generator(fn):
     private.set_generator(fn)
 
 
-def run(slug, progress=lambda fraction=None, desc=None: None, names=None):
+def run(slug, progress=lambda fraction=None, desc=None: None, names=None, cache_identity=None, check=None):
     """Run the episode's stages; every stage skips outputs whose input hash is unchanged. Progress follows stage lines."""
     from factory import stages
     from factory.core import Episode
@@ -151,14 +168,22 @@ def run(slug, progress=lambda fraction=None, desc=None: None, names=None):
             return super().write(text)
     tap = Tap()
     profile = load_profile()
+    if cache_identity is not None:
+        profile["clonfield_cache_identity"] = cache_identity
     # Scenes come ONLY from the local worker (or none, in `drawn` mode): the paid image APIs the engine knows are never selected here.
     from factory.providers.image import private
     profile["providers"] = {**profile.get("providers", {}), "image": ({"clonfield": 1} if private.available() else {})}
     done = 0
     for name in todo:
+        if check is not None:
+            check()
         progress(done / max(len(todo), 1), desc=f"Etapa {name}")
         with contextlib.redirect_stdout(tap):
-            __import__(f"factory.stages.{name}", fromlist=["run"]).run(ep, profile)
+            stage = __import__(f"factory.stages.{name}", fromlist=["run"])
+            if name == "render" and check is not None:
+                stage.run(ep, profile, check=check)
+            else:
+                stage.run(ep, profile)
         done += 1
     progress(1.0, desc="Vídeo pronto")
     return status(slug)

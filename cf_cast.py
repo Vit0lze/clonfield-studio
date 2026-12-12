@@ -37,9 +37,14 @@ def _index(base):
 def load(base):
     try:
         items = json.loads(_index(base).read_text(encoding="utf-8"))
-        return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str) and isinstance(i.get("name"), str)]
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError) as exc:
+        raise ValueError("Não consegui ler o índice do Elenco. O arquivo foi preservado.") from exc
+    if not isinstance(items, list) or any(not isinstance(i, dict) or not isinstance(i.get("id"), str)
+                                          or not isinstance(i.get("name"), str) for i in items):
+        raise ValueError("O índice do Elenco tem formato inválido. O arquivo foi preservado.")
+    return items
 
 
 def _save(base, items):
