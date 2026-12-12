@@ -172,4 +172,8 @@ A [nova tomada](../outputs/driver/wan.mp4) tem 33 quadros a 16 fps em 832 × 480
 
 No segundo ensaio, os avanços sucessivos em blocos de oito quadros foram de cerca de 13, 86 e 199 px. A partir do quadro 26 há pintura vermelha na borda direita. O centro deixa de representar o carro completo. A falésia permanece aproximadamente no mesmo lugar. Há um motorista visível e o reflexo acompanha a saída. A checagem marcou 30 de 32 pares ativos, sem salto de brilho, tela preta ou congelamento.
 
-**Aprovado para estudar a arrancada. Pendente para entrega final.** O contorno do para-brisa muda na passagem da vista lateral para a traseira. O giro das rodas fica indistinto no desfoque e falta uma esteira de água convincente. Para separar o efeito da destilação, repetir com a mesma imagem 4352, seed de vídeo 4351, enquadramento e instrução de movimento, usando o perfil de 20 passos. Avaliar os dois clipes nas mesmas posições temporais antes de alterar o padrão das receitas.
+**Aprovado para estudar a arrancada. Pendente para entrega final.** O contorno do para-brisa muda na passagem da vista lateral para a traseira. O giro das rodas fica indistinto no desfoque e falta uma esteira de água convincente.
+
+### Comparação com o perfil completo
+
+Repetimos a tomada com a mesma imagem e seed. O A14B Q4 de 20 passos avançou mais no primeiro segundo, mas a câmera acompanhou o carro. Mantivemos o perfil rápido para estudar essa arrancada. A mudança simultânea dos adaptadores, passos, CFG e shift impede atribuir a diferença só à destilação. A [matriz de vídeo na T4](MATRIZ_VIDEO_T4.md) detalha os 15 ensaios, incluindo a correção da força da foto no LTX.

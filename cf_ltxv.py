@@ -3,7 +3,7 @@
 Weights: Lightricks/LTX-Video `ltx-video-2b-v0.9.5.safetensors` (6.3 GB; the licence on the model card is "other": read it before commercial use) and the
 fp8-scaled T5-XXL text encoder from comfyanonymous/flux_text_encoders (5.2 GB, Apache-2.0; the template links the 9.8 GB fp16 one, the fp8 file is the
 usual choice to fit RAM and is NOT what the template authors tested). Graph: the official templates, converted by cf_ui2api.
-STATE: graphs ACCEPTED by a real ComfyUI 0.44.0 on CPU; nothing generated (BLOQUEADO_GPU): speed, VRAM and quality unmeasured.
+Image-to-video tested on T4 at 832 × 480 and 33 frames. See the driver matrix for results.
 """
 
 import os
@@ -29,7 +29,17 @@ def frames_for(seconds, fps):
     return int(8 * max(1, round((float(seconds) * int(fps) - 1) / 8)) + 1)
 
 
-def build(objinfo, mode, prompt, seconds=4, fps=24, width=768, height=512, steps=30, cfg=3.0, seed=-1, image="entrada.png", negative=NEGATIVE):
+DEFAULT_STRENGTH = 1.0
+TEMPLATE_STRENGTH = 0.15
+
+
+def reference_strength(value):
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise ValueError("Use uma força de referência entre 0 e 1.")
+    return float(value)
+
+
+def build(objinfo, mode, prompt, seconds=4, fps=24, width=768, height=512, steps=30, cfg=3.0, seed=-1, image="entrada.png", negative=NEGATIVE, *, strength=DEFAULT_STRENGTH):
     spec = T2V if mode == "text" else I2V if mode == "image" else None
     if spec is None:
         raise ValueError("Escolha texto em vídeo ou foto em movimento.")
@@ -53,6 +63,7 @@ def build(objinfo, mode, prompt, seconds=4, fps=24, width=768, height=512, steps
                  spec["sampler"]: {"noise_seed": seed, "cfg": float(cfg)}, spec["scheduler"]: {"steps": int(steps)}, spec["video"]: {"fps": float(fps)}}
     if mode == "image":
         overrides[spec["image"]] = {"image": image}
+        overrides[spec["latent"]]["strength"] = reference_strength(strength)
     return ui2api.convert(wf, objinfo, outputs=[spec["output"]], overrides=overrides)
 
 

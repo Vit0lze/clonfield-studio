@@ -254,7 +254,9 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       const out = h("span", { class: "mono dim" });
       const range = slider({ ...f, zero_label: f.min === 0 && f.default === 0 ? "auto" : null }, values[f.id], v => { values[f.id] = v; if (TUNING.has(f.id)) markManual(); });
       binders[f.id] = v => { values[f.id] = v; range.set(v); };
-      return field(f.label, range, f.help);
+      const sliderField = field(f.label, range, f.help);
+      if (f.models && !f.manual) refresh.push(() => { sliderField.hidden = !f.models.includes(values.model); });
+      return sliderField;
     }
     if (f.type === "switch") return switchRow(f.label, values[f.id], v => { values[f.id] = v; rerun(); });  // rerun refreshes the «Falta:» line and the button
     if (f.type === "set") return setControl(f);

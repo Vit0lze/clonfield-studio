@@ -182,3 +182,26 @@ def test_wan_review_refuses_to_compare_animated_reference(tmp_path):
                                   append_images=[Image.new("RGB", (16, 16), "white")], duration=100)
     with pytest.raises(ValueError, match="estática"):
         framed_reference(path, (16, 16))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_ltx_reopen_keeps_reference_strength_including_old_template(tmp_path, monkeypatch, asgi_loop_tick):
+    monkeypatch.setenv("CLONFIELD_FAKE_VRAM", "15")
+    monkeypatch.setattr(cf_factory, "configure", lambda _: None)
+    out = tmp_path / "out"
+    (out / "jobs").mkdir(parents=True)
+    take = dict(seed=4351, model="ltxv-2b", planned=dict(fps=16), prompt="A red car on a coastal road.")
+    for name, strength in (("old", None), ("new", .65)):
+        params = dict(model=take["model"], _video_takes=[dict(take)])
+        if strength is not None:
+            params["_video_takes"][0]["ltx_strength"] = strength
+        job = dict(id="job_" + name, app="animate", title="LTX", status="concluído", fraction=1., desc="pronto", results=[],
+                   created=100., started=101., finished=102., lane="gpu", params=params, version=1)
+        (out / "jobs" / f"job_{name}.json").write_text(json.dumps(job))
+    app = cf_api.build_app(tmp_path, out, lambda token: token == "test", "test")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver/clonfield/api/",
+                           headers={"Authorization": "Bearer test"}) as client:
+        for name, expected in (("old", .15), ("new", .65)):
+            response = await client.get(f"jobs/job_{name}/wan-settings/1")
+            assert response.raise_for_status().json()["values"]["ltx_strength"] == expected

@@ -756,7 +756,8 @@ def run_ltxv(ctx, p, tier):
             session.trust_env = False
             info = session.get(f"{workflows.SERVER}/object_info", timeout=60).json()
         graphs = [ltxv.build(info, mode, p["prompt"], float(p.get("seconds", 4)), fps, width, height, steps, float(p.get("cfg") or 3.0),
-                             -1 if seed < 0 else seed + i, negative=p.get("negative") or ltxv.NEGATIVE) for i in range(count)]
+                             -1 if seed < 0 else seed + i, negative=p.get("negative") or ltxv.NEGATIVE,
+                             strength=p.get("ltx_strength", ltxv.DEFAULT_STRENGTH)) for i in range(count)]
     except (ValueError, requests.RequestException) as exc:
         raise JobError(str(exc)) from None
     for index, graph in enumerate(graphs):
@@ -771,6 +772,8 @@ def run_ltxv(ctx, p, tier):
         take = dict(model="ltxv-2b", seed=sampler["noise_seed"], cfg=sampler["cfg"], steps=steps,
                     requested_seconds=float(p.get("seconds", 4)), planned=planned,
                     prompt=graph[spec["positive"]]["inputs"]["text"], graph_sha256=graph_hash)
+        if mode == "image":
+            take["ltx_strength"] = latent["strength"]
         job = workflows.run(graph, ctx.out_dir, scaled(ctx, index, count), prepare=partial(ltxv.prepare, image=image), title=f"{p['mode']} · LTX-Video 2B", control=ctx.control, family="ltxv", stall=2400)
         files = collect_job(ctx, job)
         videos = [Path(path) for path in files if cf_jobs.KINDS.get(Path(path).suffix.lower()) == "video"]
@@ -1660,12 +1663,16 @@ def build_registry():
             dict(id="variations", type="seg", label="Variações", default=1, options=[opt(n, str(n), "") for n in range(1, 5)]),
             dict(id="width", type="number", label="Largura (Personalizado)", default=832, advanced=True, help="Só vale em «Personalizado»."),
             dict(id="height", type="number", label="Altura (Personalizado)", default=480, advanced=True),
-            dict(id="fps", type="number", label="Quadros por segundo", default=0, advanced=True, help="0 usa o padrão do modelo (16 no A14B, 24 no 5B)."),
+            dict(id="fps", type="number", label="Quadros por segundo", default=0, advanced=True, help="0 usa o padrão do modelo (16 no A14B, 24 no 5B e no LTX)."),
             dict(id="negative", type="textarea", label="Evitar", default="flicker, artifacts, blurry, subtitles", advanced=True, rows=2),
+            *([dict(id="ltx_strength", type="slider", label="Força da foto inicial", default=ltxv.DEFAULT_STRENGTH,
+                    min=0, max=1, step=.05, advanced=True, models=["ltxv-2b"],
+                    help="No LTX, 1 preserva mais a foto. Reduza para reinterpretar o primeiro quadro. O fluxo anterior usava 0,15.")]
+              if with_image and not last_frame else []),
             dict(id="fast", type="switch", label="Rápido: LoRA LightX2V de 4 passos (só A14B)", default=False,
-                 help="Destilação oficial do ComfyUI: 4 passos, CFG 1, shift 5 (no lugar dos 20 passos). Baixa mais 2 × 1,2 GB de LoRAs. Qualidade e tempo não medidos em GPU ainda."),
+                 help="Destilação oficial do ComfyUI: 4 passos, CFG 1, shift 5 (no lugar dos 20 passos). Baixa mais 2 × 1,2 GB de LoRAs. Testado em foto para vídeo na T4 em 832 × 480 com 33 quadros."),
             dict(id="steps", type="slider", label="Passos", default=20, min=wan.STEPS[0], max=wan.STEPS[1], step=1, advanced=True),
-            dict(id="cfg", type="number", label="CFG", default=0, advanced=True, help="0 usa o padrão do modelo (3,5 no A14B, 5 no 5B)."),
+            dict(id="cfg", type="number", label="CFG", default=0, advanced=True, help="0 usa o padrão do modelo (3,5 no A14B, 5 no 5B e 3 no LTX)."),
             dict(id="seed", type="number", label="Seed", default=-1, advanced=True),
             *director_fields()]
 

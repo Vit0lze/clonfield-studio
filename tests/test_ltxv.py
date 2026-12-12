@@ -69,3 +69,20 @@ def test_the_video_apps_offer_ltx_and_dispatch_to_it(monkeypatch, tmp_path):
     monkeypatch.setattr(cf_apps.workflows, "SERVER", "http://127.0.0.1:9")
     with pytest.raises(cf_jobs.JobError):
         cf_apps.run_wan(Ctx(), dict(mode=wan.TEXT_MODE, model="ltxv-2b", prompt=LONG), cf_tiers.detect())
+
+
+def test_first_frame_strength_default_and_legacy_template():
+    graph = ltxv.build(OBJ, "image", LONG, seconds=2, fps=16, width=832, height=480, seed=4351)
+    legacy = ltxv.build(OBJ, "image", LONG, seconds=2, fps=16, width=832, height=480, seed=4351,
+                        strength=ltxv.TEMPLATE_STRENGTH)
+    assert graph["77"]["inputs"]["strength"] == 1
+    assert legacy["77"]["inputs"]["strength"] == .15
+    legacy["77"]["inputs"]["strength"] = 1
+    assert graph == legacy
+    assert "strength" not in ltxv.build(OBJ, "text", LONG)["70"]["inputs"]
+
+
+@pytest.mark.parametrize("invalid", [True, None, "0.5", float("nan"), -0.1, 1.1])
+def test_strength_guard(invalid):
+    with pytest.raises(ValueError, match="referência"):
+        ltxv.build(OBJ, "image", LONG, strength=invalid)

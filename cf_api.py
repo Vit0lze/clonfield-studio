@@ -1325,6 +1325,8 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
             resolved["mode"] = next(field["default"] for field in app.fields(tier) if field["id"] == "mode")
             limits = (8, 60) if resolved.get("model") == "ltxv-2b" else cf_apps.wan.STEPS
             cf_apps.wan.generation_controls(resolved, 24, steps=limits)
+            if app.id == "animate" and resolved.get("model") == "ltxv-2b":
+                resolved["ltx_strength"] = cf_apps.ltxv.reference_strength(resolved["ltx_strength"])
             saved = {}
             for field in app.fields(tier):
                 values = params if field["type"] in FILE_FIELDS else resolved
@@ -1525,6 +1527,8 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         fields = cf_apps.registry()[app_id].fields(tier)
         defaults = {field["id"]: field.get("default") for field in fields if field["id"].startswith("dir_")}
         values = {field["id"]: params[field["id"]] for field in fields if field["id"] in params}
+        if app_id == "animate" and take["model"] == "ltxv-2b":
+            values["ltx_strength"] = take.get("ltx_strength", params.get("ltx_strength", cf_apps.ltxv.TEMPLATE_STRENGTH))
         return {**values, **defaults, "prompt": take["prompt"], "seed": take["seed"], "variations": 1,
                 "fps": take["planned"]["fps"], "model": take["model"], "_asset_versions": params.get("_asset_versions", {})}
 
