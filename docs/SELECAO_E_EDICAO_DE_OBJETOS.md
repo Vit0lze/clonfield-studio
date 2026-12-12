@@ -1,0 +1,56 @@
+# Selecionar e editar um objeto
+
+Em **Apps → Selecionar objeto**, envie um MP4 curto e desenhe uma caixa justa ao redor de um único objeto no primeiro quadro. Gere a máscara e confira se a silhueta acompanha o objeto. A caixa é usada uma vez. O modelo SAM 2.1 Tiny acompanha os quadros seguintes. Se o objeto sair do quadro ou ficar oculto, confira a máscara antes de gastar GPU.
+
+Os três botões da máscara levam o original e a máscara para a próxima ferramenta.
+
+| Ação | Efeito |
+| --- | --- |
+| Ajustar cor em CPU | Gira a matiz dos pixels brancos da seleção e ajusta a saturação. Pode afetar vidros, rodas e reflexos dentro da silhueta. |
+| Trocar fundo com esta máscara | O Chroma mantém a área branca e usa o fundo escolhido no restante da cena. |
+| Editar objeto com VACE | O modelo gera conteúdo para a área branca. Descreva a aparência final da cena. O exterior é recomposto a partir da tomada original. |
+
+Em **Editar objeto** ou **Ajustar cor do objeto**, use **Salvar nos Ativos e abrir Cinema**. A tomada passa a ficar disponível na biblioteca. Escolha o projeto e insira a versão desejada na montagem.
+
+## Limites da primeira versão
+
+- MP4 de 2 a 81 quadros, de 1 a 60 fps constantes, dimensões pares até Full HD, pixels quadrados e sem rotação pendente. Use o mesmo tamanho e ritmo para uma máscara externa. Todas as entradas precisam estar disponíveis no Studio durante a edição.
+- O VACE usa dimensões múltiplas de 16 e comprimento 4n+1. A resolução de trabalho é limitada pelo equivalente a 33 quadros em 832 × 480. O lado menor precisa ter 128 pixels nessa resolução. O último quadro é repetido quando necessário e o excedente é retirado na montagem.
+- O recorte da edição tem limite rígido de 50% na máscara. Elementos novos não ultrapassam o contorno. A montagem restaura o formato original, recodifica o vídeo em H.264 e a primeira faixa de áudio, se houver, em AAC. A compressão e a conversão de cor podem mudar pixels no exterior.
+- A seleção acompanha um objeto por vez. Não há garantia de reconstrução da identidade. Confira rodas, bordas, sombras e reflexos antes de aprovar.
+
+## Ambiente
+
+A instalação local usada no teste isolou o SAM do ComfyUI. A partir da raiz do Studio, com FFmpeg, FFprobe e uv instalados, rode uma vez.
+
+```sh
+uv venv --python 3.12 outputs/sam2-env
+uv pip install --python outputs/sam2-env/bin/python --torch-backend cpu -r requirements-sam2.txt
+```
+
+Em um Colab com PyTorch e torchvision compatíveis já instalados, use um ambiente que possa reutilizar a CUDA do runtime.
+
+```sh
+uv venv --seed --system-site-packages outputs/sam2-env
+outputs/sam2-env/bin/python -m pip install -r requirements-sam2.txt
+```
+
+O Studio procura o interpretador em `CLONFIELD_SAM_PYTHON`, depois em `outputs/sam2-env/bin/python` e por fim usa o próprio Python. A primeira execução precisa acessar os pesos do [SAM 2.1 Tiny](https://huggingface.co/facebook/sam2.1-hiera-tiny/tree/de431c4043854a71d8101e17995dfe596bf101a5). O processo sai depois da geração. Não instale a versão fixa do Transformers no ambiente global do Colab, pois outros pacotes podem exigir uma versão diferente do Hugging Face Hub.
+
+O VACE requer o worker ComfyUI v0.44.0 com os nós nativos de vídeo, máscara e [WanVaceToVideo](https://github.com/Comfy-Org/ComfyUI/blob/v0.44.0/comfy_extras/nodes_wan.py). A preparação em `cf_vace.py` verifica os pesos do [Wan 2.1 VACE 1.3B](https://huggingface.co/Comfy-Org/Wan-2.1/tree/d6258323e18f14c60d37899da97ca555f3118259), UMT5 e VAE. O conjunto ocupa aproximadamente 11,3 GB em disco. Confira também o [projeto VACE](https://github.com/ali-vilab/VACE) e o [SAM 2](https://github.com/facebookresearch/sam2).
+
+
+## Ensaio com o conversível na T4
+
+Usamos o [vídeo de referência gerado pelo Studio](../outputs/t4-stage1/wide/wan.mp4), 832 × 480, 33 quadros a 16 fps. A seleção normalizada começou em x = 0,15 e y = 0,41, com largura de 0,55 e altura de 0,36. A máscara veio do SAM 2.1 Tiny executado na T4. O VACE usou 20 passos, CFG 5, seed 4351 e o grafo de `cf_vace.py`. O prompt foi `A bright cobalt blue classic convertible with shiny blue paint, chrome bumpers and black tires drives to the right on the coastal highway. Cinematic, realistic photography.` O negativo foi `red, distorted, blurry, text`.
+
+O ComfyUI registrou 371,27 s de execução do grafo, sem os downloads. Uma amostra de memória no fim da execução chegou a 13.847 MiB. O ajuste em CPU usou matiz −120° e saturação 1. As duas edições conservaram 33 quadros, com variação em 32 pares e sem saltos de brilho marcados. A diferença absoluta média RGB em relação ao vídeo inicial foi calculada nos quadros nativos, separando interior e exterior pelo canal vermelho da máscara acima de 127.
+
+| Método | Dentro da seleção (0–255) | Fora da seleção (0–255) | Observação |
+| --- | ---: | ---: | --- |
+| [CPU](../outputs/region/blue.mp4) | 46,33 | 1,09 | Preservou melhor o desenho da carroceria. O ajuste de tom também afetou reflexos e cromados. |
+| [VACE](../outputs/region/vace.mp4) | 77,79 | 1,10 | Recriou a pintura, o para-brisa e detalhes das rodas. A cor ficou mais saturada. |
+
+A [comparação em vídeo](../outputs/region/comparacao.mp4) e as folhas a 30 fps da [máscara](../outputs/region/mask-30fps.jpg), do [ajuste de cor](../outputs/region/blue-30fps.jpg) e do [VACE](../outputs/region/vace-30fps.jpg) ficam em outputs, fora do Git.
+
+A inferência do SAM e a do VACE foram executadas por scripts no Colab. A composição final usou o módulo do Studio localmente. O teste de navegador usou SAM real em CPU com cinco quadros, verificou o envio dos dois vídeos para VACE e Chroma, processou a cor em CPU e abriu o Cinema após a publicação do ativo. O teste automatizado do endpoint VACE simula a geração, com arquivos reais na entrada, na composição e na publicação. O clipe de demonstração é silencioso. O teste de áudio usa um tom sintetizado.

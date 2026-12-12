@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -152,6 +153,10 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         used = (data.get("params") or {}).get("_asset_versions")
         if used:
             data["asset_versions"] = used  # which AssetRef version each a_/v_ id resolved to (provenance)
+        if job.app == "sam2" and job.status == "concluído":
+            sources = job_media_ids(data.get("params") or {}, "video")
+            if sources:
+                data["source_video_id"] = sources[0]
         if job.app == "chroma":
             data["source_video_id"] = (data.get("params") or {}).get("_chroma_source")
             data["source_video_offset"] = ((data.get("params") or {}).get("_chroma_timing") or {}).get("source_picture_start", 0)
@@ -1246,7 +1251,7 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
             ids = [ids] if isinstance(ids, str) else ids
             if not isinstance(ids, list):
                 raise ValueError(f"{field['label']}: envie uma lista de arquivos.")
-            strict_inputs = app.id in ("chroma", "openjutsu") or app.id in cf_apps.wan.APP_IDS
+            strict_inputs = app.id in ("chroma", "openjutsu", "sam2", "vace", "recolor") or app.id in cf_apps.wan.APP_IDS
             if strict_inputs and len(ids) > field["max"]:
                 raise ValueError(f"{field['label']}: envie até {field['max']} arquivo(s).")
             paths = []
@@ -1277,10 +1282,21 @@ def build_app(base, out_dir, verify, secret, portal_dir=None):
         params = body.get("params") or {}
         if not isinstance(params, dict):
             raise ValueError("Informe os parâmetros em um objeto.")
-        if app.id in ("create", "frame", "openjutsu"):
+        if app.id in ("create", "frame", "openjutsu", "sam2", "vace", "recolor"):
             params = {field["id"]: params[field["id"]] for field in app.fields(tier) if field["id"] in params}
         used = {}
         resolved = resolve_files(app, params, used)
+        if app.id == "sam2":
+            cf_apps.cf_object_video.selection(resolved.get("boxes"))
+        if app.id == "vace":
+            if not isinstance(resolved["prompt"], str) or not resolved["prompt"].strip() or not isinstance(resolved["negative"], str):
+                raise ValueError("Descreva o resultado esperado da edição.")
+            if type(resolved["cfg"]) not in (int, float) or not 1 <= resolved["cfg"] <= 10:
+                raise ValueError("Escolha um CFG entre 1 e 10.")
+            resolved["steps"] = cf_apps.wan.integer_control(resolved["steps"], "Passos", 1, 50)
+            seed = cf_apps.wan.integer_control(resolved["seed"], "Seed", -1, 2**53 - 1)
+            resolved["seed"] = secrets.randbits(32) if seed == -1 else seed
+            params.update({key: resolved[key] for key in ("prompt", "negative", "cfg", "steps", "seed")})
         if app.id == "create":
             count = cf_apps.wan.integer_control(resolved["variations"], "Variações", 1, 4)
             resolved["seed"] = cf_apps.wan.integer_control(resolved["seed"], "Seed", -1, 2**53 - count)

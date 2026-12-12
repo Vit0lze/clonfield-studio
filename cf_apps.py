@@ -43,6 +43,7 @@ import cf_region as region
 import cf_seedvr2 as seedvr2
 import cf_seethrough as seethrough
 import cf_upscale as upscale
+import cf_object_video
 import cf_wan as wan
 import cf_wan_review as wan_review
 import cf_workflows as workflows
@@ -1250,6 +1251,60 @@ def run_compare(ctx, p, tier):
     return [path]
 
 
+def run_sam2(ctx, p, tier):
+    import cf_sam2
+    import cf_worker
+    import requests
+
+    video = Path(p["video"][0])
+    clip = cf_object_video.inspect(video)
+    box = cf_object_video.selection(p.get("boxes"))
+    output = finish.output_path(ctx.out_dir, "sam2-mascara", ".mp4")
+    ctx.progress(0, desc="Preparando o recorte do objeto")
+    with cf_worker.hold(progress=lambda text: ctx.progress(0, desc=text)):
+        with requests.Session() as session:
+            session.trust_env = False
+            workflows.free_models(session)
+        cf_sam2.run_isolated(video, output, box, clip.rate, ctx.progress, ctx.check)
+    ctx.check()
+    if cf_object_video.inspect(output) != clip:
+        raise JobError("A máscara ficou fora de sincronia com o vídeo.")
+    return [output]
+
+
+def run_recolor(ctx, p, tier):
+    ctx.progress(.1, desc="Ajustando a cor dentro da máscara")
+    output = finish.output_path(ctx.out_dir, "matiz", ".mp4")
+    cf_object_video.recolor(p["video"][0], p["mask"][0], output, p.get("degrees", -120), p.get("saturation", 1))
+    ctx.check()
+    return [output]
+
+
+def run_vace(ctx, p, tier):
+    import cf_vace
+    from tempfile import TemporaryDirectory
+
+    video, mask = Path(p["video"][0]), Path(p["mask"][0])
+    clip = cf_object_video.inspect(video)
+    width, height, frames = clip.model_size()
+    graph = cf_vace.make_graph(p["prompt"], p.get("negative", ""), width, height, frames, clip.rate,
+                               p.get("steps", 20), p.get("cfg", 5), p.get("seed", -1))
+    ctx.progress(.01, desc="Conferindo a máscara e o tempo dos quadros")
+    with TemporaryDirectory(dir=ctx.out_dir) as temp:
+        source, matte = cf_object_video.aligned_inputs(video, mask, temp, clip)
+        ctx.check()
+        job = workflows.run(graph, ctx.out_dir, ctx.progress, prepare=partial(cf_vace.prepare, video=source, mask=matte),
+                            title="Edição localizada · VACE", control=ctx.control, family="vace", stall=1800)
+        files = collect_job(ctx, job)
+        if len(files) != 1 or files[0].suffix.lower() != ".mp4":
+            raise JobError("O VACE precisa entregar um vídeo MP4.")
+        ctx.progress(.94, desc="Restaurando o exterior da máscara e o áudio")
+        output = finish.output_path(ctx.out_dir, "vace", ".mp4")
+        cf_object_video.composite(video, mask, files[0], output, clip)
+    ctx.check()
+    return [output]
+
+
 def run_openjutsu(ctx, p, tier):
     try:
         graph = openjutsu.build_graph(p.get("start", 0), p.get("seconds", 5), p.get("quality", 480),
@@ -1821,6 +1876,27 @@ def build_registry():
         App("compare", "Comparar imagens", "Melhorar", "Antes e depois lado a lado.", "finish", run_compare,
             lambda t: [dict(id="before", type="files", label="Antes", accept="image", max=1, min=1),
                        dict(id="after", type="files", label="Depois", accept="image", max=1, min=1)], lane="cpu"),
+        App("sam2", "Selecionar objeto", "Vídeo", "Desenhe uma caixa e acompanhe o objeto com uma máscara animada.", "finish", run_sam2,
+            lambda t: [dict(id="video", type="files", label="Tomada original", accept="video", max=1, min=1),
+                       dict(id="boxes", type="boxes", label="Objeto no primeiro quadro", max=1, default=[])],
+            note="SAM 2.1 Tiny · MP4 de 2 a 81 quadros com taxa constante. Branco marca o objeto. Revise o recorte antes de editar."),
+        App("recolor", "Ajustar cor do objeto", "Vídeo", "Mude a matiz na região branca da máscara sem gerar novos quadros.", "finish", run_recolor,
+            lambda t: [dict(id="video", type="files", label="Tomada original", accept="video", max=1, min=1),
+                       dict(id="mask", type="files", label="Máscara animada", accept="video", max=1, min=1),
+                       dict(id="degrees", type="slider", label="Matiz (graus)", min=-180, max=180, step=1, default=-120,
+                            help="Gire o tom de todas as cores selecionadas. Comece em −120° para passar de vermelho a azul."),
+                       dict(id="saturation", type="slider", label="Saturação", min=0, max=3, step=.05, default=1)],
+            lane="cpu", note="Ajuste local em CPU · Use uma máscara do SAM ou um MP4 sincronizado. O áudio é mantido."),
+        App("vace", "Editar objeto", "Vídeo", "Altere a região branca de uma máscara e conserve o restante da tomada.", "finish", run_vace,
+            lambda t: [dict(id="video", type="files", label="Tomada original", accept="video", max=1, min=1),
+                       dict(id="mask", type="files", label="Máscara animada", accept="video", max=1, min=1,
+                            help="Branco edita, preto preserva. Use Selecionar objeto para criar esta máscara."),
+                       dict(id="prompt", type="textarea", label="Como a cena deve ficar", required=True, rows=3, default=""),
+                       dict(id="negative", type="textarea", label="O que evitar", default="", advanced=True),
+                       dict(id="steps", type="slider", label="Passos", min=1, max=50, step=1, default=20, advanced=True),
+                       dict(id="cfg", type="slider", label="CFG", min=1, max=10, step=.5, default=5, advanced=True),
+                       dict(id="seed", type="number", label="Seed", default=-1, advanced=True)],
+            note="Wan 2.1 VACE 1.3B · Experimental. MP4 de 2 a 81 quadros, com máscara de mesmo tamanho e ritmo. Mantém o áudio original."),
         App("openjutsu", "Trocar personagem", "Identidade", "Aplique uma referência a um clipe (OpenJutsu H3).", "identity", run_openjutsu,
             lambda t: [dict(id="video", type="files", label="Clipe de atuação", accept="video", max=1, min=1),
                        dict(id="character", type="files", label="Personagem", accept="image", max=1, min=1),

@@ -114,3 +114,7 @@ A [tomada em 832 × 480](../outputs/t4-stage1/wide/wan.mp4) levou 242,26 s com o
 Nos quadros 1, 9, 17, 25 e 33, o centro horizontal dos pixels vermelhos ficou em 363, 382, 405, 432 e 450 px. A borda da falésia na linha 175 ficou em 401, 402, 403, 402 e 395 px. Usamos pixels abaixo da linha 198 com R > 90, R > 1,65 G e R > 1,5 B. Para localizar a falésia, buscamos o primeiro pixel da linha com média RGB abaixo de 105. O deslocamento relativo de cerca de 93 px sustenta o movimento para a direita. Ainda há deriva de fundo. O avanço é modesto para uma arrancada e a água projetada pelas rodas não ficou evidente.
 
 **Aprovada como prévia de movimento.** O resultado justifica recomendar o tamanho padrão de 832 × 480 para essa cena. Uma única composição e uma seed não bastam para generalizar a todas as cenas. A [comparação local](../outputs/t4-stage1/index.html) inclui o controle congelado e as quatro versões. Os arquivos gerados ficam em outputs, fora do Git.
+
+## Etapa 2 · Edição de um objeto
+
+O [ensaio com a seleção do conversível](SELECAO_E_EDICAO_DE_OBJETOS.md) compara uma troca de cor em CPU e uma edição generativa com VACE 1.3B na mesma máscara do SAM 2.1. Os dois caminhos chegaram a uma saída em 832 × 480. A execução viabilizou edição localizada na T4. Ainda falta validar pessoas, oclusões, sequências longas e continuidade de identidade entre tomadas.

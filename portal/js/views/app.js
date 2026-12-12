@@ -7,7 +7,7 @@ import { favFirst, starButton, isFav } from "../favs.js";
 import { hideAdult } from "../adult.js";
 import { h, icon, clear, seg, dropdown, actionMenu, appGlyph, reconcile, bareUrl, slider, switchRow, field, toast, illustration, posterEl, artFor, fmtClock, fmtBytes } from "../ui.js";
 
-export const SEND_TO = { image: ["upscale", "look", "frame", "animate", "edit", "relight", "compare", "chroma", "openjutsu"], video: ["clip", "still", "board", "seedvr2", "chroma", "openjutsu"] };
+export const SEND_TO = { image: ["upscale", "look", "frame", "animate", "edit", "relight", "compare", "chroma", "openjutsu"], video: ["sam2", "vace", "recolor", "clip", "still", "board", "seedvr2", "chroma", "openjutsu"] };
 const NAME_LIMITS = { image: "imagem", video: "vídeo" };
 
 // «Usar em»: the apps that take this kind of media (shared with the Ativos screen).
@@ -265,13 +265,14 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       return field(f.label, editor.el);
     }
     if (f.type === "boxes") {
-      const fromVideo = app.id === "chroma" && f.id === "exclusion_boxes";
+      const chromaBoxes = app.id === "chroma" && f.id === "exclusion_boxes";
+      const fromVideo = chromaBoxes || app.id === "sam2";
       const first = () => {
         const item = (fromVideo ? values.video : values.source || values.image || values.refs)?.[0];
         return item && !item.pending && item.kind === (fromVideo ? "video" : "image") ? api.url(item.url) : "";
       };
       let tracking = null, detached = false;
-      const trackBox = fromVideo ? async (box, start, maxKeyframes) => {
+      const trackBox = chromaBoxes ? async (box, start, maxKeyframes) => {
         const file = values.video?.[0];
         if (!file?.id || file.pending) throw new Error("Aguarde o envio da tomada.");
         const job = await api.post("/chroma/track", { video: file.id, box, start, max_keyframes: maxKeyframes });
@@ -295,7 +296,7 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
         if (tracking) api.post(`/jobs/${tracking}/cancel`).catch(() => {});
       });
       const editor = boxEditor({ boxes: values[f.id], max: f.max, getImage: first, video: fromVideo,
-        keyframes: fromVideo, trackBox, detail: Boolean(f.detail), onChange: () => rerun() });
+        keyframes: chromaBoxes, trackBox, detail: Boolean(f.detail), onChange: () => rerun() });
       let prior = first();
       refresh.push(() => {
         const next = first();
@@ -736,7 +737,8 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       files.length ? h("div", { class: "audio-list" }, files.map(r => h("figure", { class: "audio-card" }, h("figcaption", null, icon("cube", "sm"), " ", r.name, " · ", fmtBytes(r.size), " · ",
         h("a", { href: api.url(r.url), download: r.name }, "Baixar"))))) : null,
       job.message ? h("p", { class: "hint" }, job.message) : null,
-      h("div", { class: "actions" }, first && (!review || openjutsu) ? sendMenu(first, first.original ? stateFor(job, first.original).resultJobId : job.id) : null,
+      objectActions(job, first?.original || first),
+      h("div", { class: "actions" }, first && app.id !== "sam2" && (!review || openjutsu) ? sendMenu(first, first.original ? stateFor(job, first.original).resultJobId : job.id) : null,
         app.id === "storyboard" ? shotsMenu(results, job.id) : null,
         downloadable ? h("a", { class: "btn sm", href: api.url(downloadable.url), download: downloadable.name }, icon("download", "sm"), "Baixar") : null,
         ["chroma", "openjutsu"].includes(app.id) && job.id !== chromaJobId
@@ -892,6 +894,35 @@ export async function appView(id, navigate, chromaJobId = null, chromaVersionId 
       matteFigure, openjutsu ? null : actions, feedback);
   }
   const GROUP_ICON = { Imagem: "image", Vídeo: "video", Identidade: "user", Melhorar: "sparkle", Avançado: "sliders" };
+  function objectActions(job, result) {
+    if (!result || !["sam2", "vace", "recolor"].includes(app.id)) return null;
+    const actions = h("div", { class: "actions" });
+    let saved;
+    const button = (label, target) => h("button", { class: "btn sm", type: "button", onclick: async () => {
+      const buttons = actions.querySelectorAll("button");
+      buttons.forEach(b => { b.disabled = true; });
+      try {
+        const video = target === "cinema" ? null : await api.get(`/uploads/${job.source_video_id}`);
+        saved ||= await api.post("/assets", { from: { result: result.path }, job_id: job.id });
+        if (target === "cinema") {
+          toast("Tomada salva nos Ativos. Escolha o vídeo no Cinema.");
+          navigate("#/cinema");
+        } else {
+          const mask = assetRef(saved, "video");
+          store.prefill({ app: target, values: { video: [video], [target === "chroma" ? "external_matte" : "mask"]: [mask] } });
+          navigate(`#/apps/${target}`);
+        }
+      } catch (error) { toast(error.message, "err"); }
+      finally { buttons.forEach(b => { b.disabled = false; }); }
+    } }, label);
+    if (app.id === "sam2" && job.source_video_id) {
+      actions.append(button("Editar objeto com VACE", "vace"), button("Ajustar cor em CPU", "recolor"), button("Trocar fundo com esta máscara", "chroma"));
+    } else if (["vace", "recolor"].includes(app.id)) {
+      actions.append(button("Salvar nos Ativos e abrir Cinema", "cinema"));
+    }
+    return actions;
+  }
+
   function sendMenu(result, jobId) {
     const targets = sendTargets(result.kind, app.id);
     if (!targets.length) return null;

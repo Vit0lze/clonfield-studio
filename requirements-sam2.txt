@@ -1,0 +1,8 @@
+# Local: python -m pip install -r requirements-sam2.txt
+# Colab: %pip install -r requirements-sam2.txt
+# Requires ffmpeg (libx264) and ffprobe on PATH.
+torch>=2.5
+torchvision>=0.20
+transformers==4.57.6
+Pillow
+numpy
